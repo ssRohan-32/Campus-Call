@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" fill="none">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="640" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#0B1E3B"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="360" rx="0" fill="url(#g)"/>
+  <circle cx="540" cy="70" r="130" fill="#38BDF8" fill-opacity="0.14"/>
+  <circle cx="110" cy="310" r="95" fill="#ffffff" fill-opacity="0.06"/>
+  <rect x="44" y="44" width="76" height="76" rx="20" fill="#ffffff" fill-opacity="0.16" stroke="#ffffff" stroke-opacity="0.28"/>
+  <g transform="translate(62 62)" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/>
+  </g>
+  <text x="44" y="218" fill="#ffffff" fill-opacity="0.78" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="1.6">BREW & BYTE CAFE</text>
+  <text x="44" y="264" fill="#ffffff" font-family="Plus Jakarta Sans, Inter, Arial, sans-serif" font-size="36" font-weight="800">Free Cold Brew</text>
+  <rect x="44" y="294" width="120" height="6" rx="3" fill="#38BDF8"/>
+</svg>
