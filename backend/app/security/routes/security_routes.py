@@ -1,4 +1,6 @@
-"""Security administration, encrypted file download, audit logs & live cryptography demo routes."""
+"""Security administration, public key distribution, encrypted file download,
+audit logs & live pure-asymmetric cryptography demonstration routes.
+"""
 from __future__ import annotations
 
 import base64
@@ -12,21 +14,32 @@ from ...db import fetch_all, fetch_one
 from ...errors import AppError, ForbiddenError
 from ...validators import parse_pagination, require_str
 from ..authentication.token_signing import sign_access_token, verify_access_token
-from ..crypto.aes_encryption import aes_gcm_decrypt, aes_gcm_encrypt, generate_dek
 from ..crypto.ecc import generate_ecc_keypair
+from ..crypto.ecc_elgamal import ecc_elgamal_decrypt, ecc_elgamal_encrypt
 from ..crypto.ecdh import compute_shared_secret, derive_shared_key
-from ..crypto.ecdsa import decode_signature, ecdsa_sign, ecdsa_verify, encode_signature
-from ..crypto.ecies import ecies_decrypt, ecies_encrypt
-from ..crypto.hmac_sha256 import hmac_sha256_hex, verify_hmac_sha256
+from ..crypto.ecdsa import ecdsa_sign, ecdsa_verify, encode_signature
 from ..crypto.pbkdf2 import pbkdf2_hmac_sha256
-from ..crypto.rsa_oaep import rsa_oaep_decrypt, rsa_oaep_encrypt
-from ..key_management.key_manager import get_active_key_meta, get_private_key, get_public_key, list_key_metadata
+from ..crypto.rsa_oaep import rsa_oaep_decrypt_chunked, rsa_oaep_encrypt_chunked
+from ..key_management.key_manager import (
+    get_active_key_meta,
+    get_private_key,
+    get_public_key,
+    list_key_metadata,
+    list_public_keys,
+)
 from ..key_management.key_rotation import list_rotation_history, rotate_key
 from ..services.audit_service import get_security_overview_stats, list_security_events, record_security_event
 from ..services.integrity_service import verify_envelope_hmac
 from ..services.secure_storage import read_encrypted_upload
 
 security_bp = Blueprint("security", __name__, url_prefix="/api/security")
+
+
+# ---------- Public Key Distribution Endpoint ----------
+@security_bp.get("/keys/public")
+def public_key_distribution():
+    """Distribute active public keys (NEVER private keys) for verification & key exchange."""
+    return jsonify({"items": list_public_keys()})
 
 
 # ---------- Authenticated & Authorized Encrypted File Download ----------
@@ -41,7 +54,6 @@ def download_encrypted_file(file_id: str):
     is_staff = user["role"] in {"moderator", "superadmin"}
     is_owner = meta.get("owner_id") == user["id"]
 
-    # Enforce entity-level authorization before decrypting file bytes!
     if not (is_staff or is_owner):
         if meta["entity_type"] == "tasks" and meta.get("entity_id"):
             task = fetch_one(
@@ -59,35 +71,14 @@ def download_encrypted_file(file_id: str):
                 or task["assignee_id"] == user["id"]
             )
             if not allowed:
-                record_security_event(
-                    event_type="unauthorized_access",
-                    outcome="blocked",
-                    user_id=user["id"],
-                    severity="warning",
-                    ip_address=request.remote_addr,
-                    metadata={"file_id": file_id, "entity_type": "tasks"},
-                )
+                record_security_event("unauthorized_access", "blocked", user["id"], "warning", request.remote_addr, metadata={"file_id": file_id})
                 raise ForbiddenError("You are not authorized to access this encrypted file.")
         else:
-            record_security_event(
-                event_type="unauthorized_access",
-                outcome="blocked",
-                user_id=user["id"],
-                severity="warning",
-                ip_address=request.remote_addr,
-                metadata={"file_id": file_id},
-            )
+            record_security_event("unauthorized_access", "blocked", user["id"], "warning", request.remote_addr, metadata={"file_id": file_id})
             raise ForbiddenError("You are not authorized to access this encrypted file.")
 
-    plaintext, filename, mime_type = read_encrypted_upload(
-        file_id, actor_user_id=user["id"], ip_address=request.remote_addr
-    )
-    return send_file(
-        io.BytesIO(plaintext),
-        mimetype=mime_type,
-        as_attachment=False,
-        download_name=filename,
-    )
+    plaintext, filename, mime_type = read_encrypted_upload(file_id, actor_user_id=user["id"], ip_address=request.remote_addr)
+    return send_file(io.BytesIO(plaintext), mimetype=mime_type, as_attachment=False, download_name=filename)
 
 
 # ---------- SuperAdmin Security Overview ----------
@@ -107,7 +98,6 @@ def security_overview():
 @security_bp.get("/keys")
 @require_roles("superadmin")
 def keys_list():
-    # STRICTLY metadata only — NEVER private key material
     return jsonify({"items": list_key_metadata()})
 
 
@@ -154,14 +144,12 @@ def audit_logs():
 @security_bp.get("/ciphertext-sample")
 @require_roles("superadmin")
 def ciphertext_sample():
-    """Return raw PostgreSQL ciphertext envelopes so mentor can inspect encryption at rest."""
     rows = fetch_all(
         """
         SELECT entity_type, entity_id, field_name, algorithm, wrap_algorithm,
                key_id, key_version,
                LEFT(ciphertext_b64, 48) AS ciphertext_preview,
                nonce_b64, auth_tag_b64,
-               LEFT(wrapped_dek_b64, 40) AS wrapped_dek_preview,
                hmac_sha256, updated_at
         FROM encrypted_records
         ORDER BY updated_at DESC
@@ -182,32 +170,28 @@ def ciphertext_sample():
     )
 
 
-# ---------- Interactive Mentor Cryptography Demonstrations (SuperAdmin only) ----------
+# ---------- Interactive Pure-Asymmetric Mentor Demonstrations ----------
 @security_bp.post("/demo/rsa-oaep")
 @require_roles("superadmin")
 def demo_rsa_oaep():
     data = request.get_json(silent=True) or {}
-    msg = str(data.get("message") or "CampusCall-DEK-Demo").encode("utf-8")[:120]
+    msg = str(data.get("message") or "rafiq.ahmed@g.bracu.ac.bd — Pure RSA-OAEP-2048 Demo").encode("utf-8")[:500]
     meta = get_active_key_meta("rsa_encryption")
     _, pub = get_public_key(meta["key_id"])
     _, priv = get_private_key(meta["key_id"])
-    dek = generate_dek()
-    ct_msg = rsa_oaep_encrypt(pub, msg)
-    dec_msg = rsa_oaep_decrypt(priv, ct_msg)
-    ct_dek = rsa_oaep_encrypt(pub, dek)
-    dec_dek = rsa_oaep_decrypt(priv, ct_dek)
+    ct = rsa_oaep_encrypt_chunked(pub, msg, label=b"mentor-demo")
+    recovered = rsa_oaep_decrypt_chunked(priv, ct, label=b"mentor-demo")
     return jsonify(
         {
-            "algorithm": meta["algorithm"],
+            "algorithm": "Pure Chunked RSA-OAEP-2048 (ZERO symmetric encryption)",
             "key_id": meta["key_id"],
             "key_version": int(meta["version"]),
-            "padding": "RSAES-OAEP (SHA-256 + MGF1-SHA256)",
+            "padding": "RFC 8017 RSAES-OAEP (SHA-256 + MGF1-SHA256)",
             "original_message": msg.decode("utf-8"),
-            "ciphertext_b64_preview": base64.b64encode(ct_msg).decode("ascii")[:96] + "...",
-            "ciphertext_bytes": len(ct_msg),
-            "recovered_message": dec_msg.decode("utf-8"),
-            "dek_roundtrip_match": dec_dek == dek,
-            "match": dec_msg == msg,
+            "ciphertext_b64_preview": base64.b64encode(ct).decode("ascii")[:96] + "...",
+            "ciphertext_bytes": len(ct),
+            "recovered_message": recovered.decode("utf-8"),
+            "match": recovered == msg,
         }
     )
 
@@ -216,9 +200,13 @@ def demo_rsa_oaep():
 @require_roles("superadmin")
 def demo_ecc_suite():
     data = request.get_json(silent=True) or {}
-    msg = str(data.get("message") or "BRACU CampusCall ECDH + ECDSA + ECIES Demo").encode("utf-8")
+    msg = str(data.get("message") or "BRACU CampusCall Pure ECC ElGamal + ECDH + ECDSA").encode("utf-8")[:240]
     alice_pub, alice_priv = generate_ecc_keypair()
     bob_pub, bob_priv = generate_ecc_keypair()
+
+    # Pure ECC ElGamal encryption (Koblitz embedding -> C1=rG, C2=M+rQ -> M=C2-dC1)
+    ct = ecc_elgamal_encrypt(bob_pub, msg)
+    recovered = ecc_elgamal_decrypt(bob_priv, ct)
 
     # ECDH shared secret agreement
     z_alice = compute_shared_secret(alice_priv, bob_pub)
@@ -226,24 +214,22 @@ def demo_ecc_suite():
     k_alice = derive_shared_key(alice_priv, bob_pub)
     k_bob = derive_shared_key(bob_priv, alice_pub)
 
-    # ECIES encryption
-    envelope = ecies_encrypt(bob_pub, msg)
-    recovered = ecies_decrypt(bob_priv, envelope)
-
-    # ECDSA signing & tamper test
+    # ECDSA signing & tamper detection
     sig = ecdsa_sign(alice_priv, msg)
     sig_valid = ecdsa_verify(alice_pub, msg, sig)
     tampered_valid = ecdsa_verify(alice_pub, msg + b"!", sig)
 
     return jsonify(
         {
-            "curve": "NIST P-256 (secp256r1)",
+            "curve": "NIST P-256 (secp256r1) — Pure Asymmetric Group Arithmetic (ZERO AES)",
             "alice_public_qx_preview": hex(alice_pub.x)[2:].zfill(64)[:24] + "...",
             "bob_public_qx_preview": hex(bob_pub.x)[2:].zfill(64)[:24] + "...",
+            "ecc_elgamal_ciphertext_bytes": len(ct),
+            "ecc_elgamal_ciphertext_preview": base64.b64encode(ct).decode("ascii")[:80] + "...",
+            "ecc_elgamal_recovered": recovered.decode("utf-8"),
+            "ecc_elgamal_match": recovered == msg,
             "ecdh_secrets_match": z_alice == z_bob,
             "hkdf_keys_match": k_alice == k_bob,
-            "ecies_envelope_bytes": len(envelope),
-            "ecies_recovered_message": recovered.decode("utf-8"),
             "ecdsa_signature_preview": encode_signature(sig).hex()[:32] + "...",
             "ecdsa_valid": sig_valid,
             "ecdsa_tampered_rejected": not tampered_valid,
@@ -254,14 +240,12 @@ def demo_ecc_suite():
 @security_bp.post("/demo/hmac-tamper")
 @require_roles("superadmin")
 def demo_hmac_tamper():
-    """Verify a real encrypted record's HMAC and demonstrate tampering detection (non-destructive)."""
     row = fetch_one("SELECT * FROM encrypted_records ORDER BY id ASC LIMIT 1")
     if not row:
         return jsonify({"error": "No encrypted records available."}), 404
     original_ok = verify_envelope_hmac(row, actor_user_id=g.current_user["id"], ip_address=request.remote_addr)
 
     tampered = dict(row)
-    # Flip 1 character in ciphertext in memory (never mutates DB!)
     ct = tampered["ciphertext_b64"]
     tampered["ciphertext_b64"] = ("A" if ct[0] != "A" else "B") + ct[1:]
     tampered_ok = verify_envelope_hmac(tampered, actor_user_id=g.current_user["id"], ip_address=request.remote_addr)
@@ -269,6 +253,7 @@ def demo_hmac_tamper():
     return jsonify(
         {
             "inspected_record": f"{row['entity_type']}:{row['entity_id']}.{row['field_name']}",
+            "algorithm": row["algorithm"],
             "stored_hmac_preview": row["hmac_sha256"][:24] + "...",
             "original_verified": original_ok,
             "tampered_verified": tampered_ok,
@@ -312,7 +297,6 @@ def demo_session_signature():
         ttl_seconds=60,
     )
     _, payload = verify_access_token(tok)
-    # Tamper token payload
     parts = tok.split(".")
     bad_tok = f"{parts[0]}.{parts[1]}A.{parts[2]}"
     tampered_rejected = False

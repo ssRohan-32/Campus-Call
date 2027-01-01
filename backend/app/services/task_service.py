@@ -1,4 +1,4 @@
-"""Task service integrated with ECIES-P256 + AES-256-GCM hybrid encryption,
+"""Task service integrated with pure from-scratch ECC ElGamal (NIST P-256) encryption,
 HMAC-SHA256 verification on retrieval, and strict server-side ownership RBAC.
 """
 from __future__ import annotations

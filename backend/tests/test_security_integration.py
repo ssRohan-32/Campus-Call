@@ -68,6 +68,24 @@ def test_database_stores_no_plaintext_pii(app):
     assert us["password_algo"] == "PBKDF2-HMAC-SHA256"
     assert us["password_iterations"] == 600000
 
+    # Strictly pure asymmetric encryption in PostgreSQL (ZERO AES-256-GCM rows)
+    sym_cnt = fetch_one("SELECT COUNT(*) AS cnt FROM encrypted_records WHERE algorithm NOT IN ('RSA-OAEP-2048', 'ECC-ELGAMAL-P256') OR wrapped_dek_b64 <> 'DIRECT-ASYMMETRIC' OR nonce_b64 <> 'ASYM'")["cnt"]
+    assert sym_cnt == 0
+    bad_keys = fetch_one("SELECT COUNT(*) AS cnt FROM crypto_keys WHERE priv_nonce <> 'RSA-OAEP-2048-KEK' OR priv_tag <> 'OAEP-SHA256'")["cnt"]
+    assert bad_keys == 0
+
+    # Public key distribution endpoint exposes active public keys ONLY (never private keys)
+    pk_res = app.test_client().get("/api/security/keys/public")
+    assert pk_res.status_code == 200
+    items = pk_res.get_json()["items"]
+    assert {i["purpose"] for i in items} == {"rsa_encryption", "ecc_encryption", "ecc_signing"}
+    for item in items:
+        assert "encrypted_private_key" not in item
+        assert "priv_hmac" not in item
+        assert "d" not in (item.get("public_key") or {})
+        assert "p" not in (item.get("public_key") or {})
+        assert "q" not in (item.get("public_key") or {})
+
 
 def test_2fa_enrollment_login_replay_and_recovery_codes(app):
     suf = secrets.token_hex(3)
@@ -227,8 +245,12 @@ def test_ownership_rbac_and_encrypted_file_upload(app):
 
     try:
         # Verify on-disk file is ciphertext (does NOT contain plaintext!)
-        ef = fetch_one("SELECT storage_path FROM encrypted_files WHERE file_id = %s", (file_id,))
+        ef = fetch_one("SELECT storage_path, wrap_algorithm, wrapped_dek_b64, nonce_b64 FROM encrypted_files WHERE file_id = %s", (file_id,))
+        assert ef["wrap_algorithm"] == "RSA-OAEP-2048"
+        assert ef["wrapped_dek_b64"] == "DIRECT-ASYMMETRIC"
+        assert ef["nonce_b64"] == "ASYM"
         raw_disk = Path(ef["storage_path"]).read_bytes()
+        assert raw_disk.startswith(b"RSAO")
         assert b"secret campus task" not in raw_disk
 
         # Unrestricted public /api/uploads/tasks/... MUST return 403

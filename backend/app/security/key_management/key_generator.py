@@ -2,7 +2,7 @@
 
 Never reuses a private key between encryption and digital signing:
 - ``rsa_encryption``  -> RSA-2048 (used with RSA-OAEP-SHA256)
-- ``ecc_encryption``  -> NIST P-256 (used with ECDH/ECIES)
+- ``ecc_encryption``  -> NIST P-256 (used with pure ECC ElGamal + Koblitz embedding)
 - ``ecc_signing``     -> NIST P-256 (used exclusively with ECDSA)
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from ..crypto.rsa import generate_rsa_keypair
 
 PURPOSE_SPECS = {
     "rsa_encryption": {"algorithm": "RSA-OAEP-2048", "prefix": "rsa-enc"},
-    "ecc_encryption": {"algorithm": "ECIES-P256", "prefix": "ecc-enc"},
+    "ecc_encryption": {"algorithm": "ECC-ELGAMAL-P256", "prefix": "ecc-enc"},
     "ecc_signing": {"algorithm": "ECDSA-P256", "prefix": "ecc-sig"},
 }
 

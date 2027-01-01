@@ -17,12 +17,14 @@ import pytest
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
-from app.security.crypto.aes_encryption import aes_gcm_decrypt, aes_gcm_encrypt, generate_dek  # noqa: E402
 from app.security.crypto.ecc import (  # noqa: E402
     ECPoint,
     G,
     INFINITY,
+    MAX_EMBED_BYTES,
     P256_N,
+    decode_point_to_bytes,
+    encode_bytes_to_point,
     generate_ecc_keypair,
     is_on_curve,
     is_valid_point,
@@ -30,9 +32,9 @@ from app.security.crypto.ecc import (  # noqa: E402
     point_double,
     scalar_multiply,
 )
+from app.security.crypto.ecc_elgamal import ecc_elgamal_decrypt, ecc_elgamal_encrypt  # noqa: E402
 from app.security.crypto.ecdh import compute_shared_secret, derive_shared_key  # noqa: E402
 from app.security.crypto.ecdsa import decode_signature, ecdsa_sign, ecdsa_verify, encode_signature  # noqa: E402
-from app.security.crypto.ecies import ecies_decrypt, ecies_encrypt  # noqa: E402
 from app.security.crypto.hkdf import hkdf_sha256  # noqa: E402
 from app.security.crypto.hmac_sha256 import constant_time_compare, hmac_sha256, verify_hmac_sha256  # noqa: E402
 from app.security.crypto.pbkdf2 import pbkdf2_hmac_sha256  # noqa: E402
@@ -41,7 +43,12 @@ from app.security.crypto.rsa import (  # noqa: E402
     is_probable_prime,
     mod_inverse,
 )
-from app.security.crypto.rsa_oaep import rsa_oaep_decrypt, rsa_oaep_encrypt  # noqa: E402
+from app.security.crypto.rsa_oaep import (  # noqa: E402
+    rsa_oaep_decrypt,
+    rsa_oaep_decrypt_chunked,
+    rsa_oaep_encrypt,
+    rsa_oaep_encrypt_chunked,
+)
 
 
 # ---------- HMAC-SHA256 (RFC 4231 Test Case 2 & cross-check) ----------
@@ -88,22 +95,8 @@ def test_pbkdf2_matches_reference():
     assert h1 != h2
 
 
-# ---------- AES-256-GCM ----------
-def test_aes_gcm_roundtrip_and_tamper():
-    key = generate_dek()
-    pt = b"Sensitive BRACU student record"
-    aad = b"users:1:email:v1"
-    ct, nonce, tag = aes_gcm_encrypt(key, pt, aad=aad)
-    assert aes_gcm_decrypt(key, ct, nonce, tag, aad=aad) == pt
-    with pytest.raises(Exception):
-        aes_gcm_decrypt(key, ct, nonce, tag, aad=b"wrong-aad")
-    with pytest.raises(Exception):
-        bad_ct = bytes([ct[0] ^ 1]) + ct[1:]
-        aes_gcm_decrypt(key, bad_ct, nonce, tag, aad=aad)
-
-
-# ---------- RSA + RSA-OAEP (including cross-check against cryptography reference) ----------
-def test_rsa_oaep_roundtrip_and_reference():
+# ---------- RSA + Chunked RSA-OAEP-2048 (including cross-check against cryptography reference) ----------
+def test_rsa_oaep_roundtrip_chunked_and_reference():
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import padding, rsa as ref_rsa
 
@@ -113,23 +106,38 @@ def test_rsa_oaep_roundtrip_and_reference():
     assert (pub.e * priv.d) % ((priv.p - 1) * (priv.q - 1)) == 1
     assert mod_inverse(pub.e, (priv.p - 1) * (priv.q - 1)) == priv.d
 
-    dek = generate_dek()
-    ct = rsa_oaep_encrypt(pub, dek)
+    sample = secrets.token_bytes(32)
+    ct = rsa_oaep_encrypt(pub, sample)
     assert len(ct) == 256
-    assert rsa_oaep_decrypt(priv, ct) == dek
+    assert rsa_oaep_decrypt(priv, ct) == sample
+
+    # Randomized OAEP: encrypting the same bytes twice yields different ciphertexts
+    assert rsa_oaep_encrypt(pub, sample) != ct
 
     # Invalid ciphertext must raise ValueError
     tampered = bytes([ct[0] ^ 0xFF]) + ct[1:]
     with pytest.raises(ValueError):
         rsa_oaep_decrypt(priv, tampered)
 
+    # Chunked RSA-OAEP-2048: empty, single-chunk, multi-chunk (>500B), wrong label, tampered byte
+    for payload in [b"", b"rafiq.ahmed@g.bracu.ac.bd", b"CampusCall-PII-" * 40]:
+        c_ct = rsa_oaep_encrypt_chunked(pub, payload, label=b"users:1:email:v1")
+        assert c_ct.startswith(b"RSAO")
+        assert rsa_oaep_decrypt_chunked(priv, c_ct, label=b"users:1:email:v1") == payload
+
+    long_ct = rsa_oaep_encrypt_chunked(pub, b"A" * 250, label=b"lbl-a")
+    with pytest.raises(ValueError):
+        rsa_oaep_decrypt_chunked(priv, long_ct, label=b"lbl-b")
+    with pytest.raises(ValueError):
+        rsa_oaep_decrypt_chunked(priv, long_ct[:-1] + bytes([long_ct[-1] ^ 1]), label=b"lbl-a")
+
     # Cross-check interoperability with reference cryptography library OAEP-SHA256
     ref_pub = ref_rsa.RSAPublicNumbers(pub.e, pub.n).public_key()
     ref_ct = ref_pub.encrypt(
-        dek,
+        sample,
         padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
     )
-    assert rsa_oaep_decrypt(priv, ref_ct) == dek
+    assert rsa_oaep_decrypt(priv, ref_ct) == sample
 
     # And reverse direction: our ciphertext decrypted by reference private key
     ref_priv_nums = ref_rsa.RSAPrivateNumbers(
@@ -146,11 +154,11 @@ def test_rsa_oaep_roundtrip_and_reference():
         ct,
         padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
     )
-    assert ref_pt == dek
+    assert ref_pt == sample
 
 
-# ---------- ECC NIST P-256 + ECDH + ECDSA + ECIES (including reference cross-check) ----------
-def test_ecc_arithmetic_and_validation():
+# ---------- ECC NIST P-256 + Koblitz + Pure ECC ElGamal + ECDH + ECDSA ----------
+def test_ecc_arithmetic_jacobian_and_koblitz():
     assert is_on_curve(G) is True
     assert is_valid_point(G) is True
     assert is_valid_point(INFINITY) is False
@@ -160,8 +168,24 @@ def test_ecc_arithmetic_and_validation():
     assert point_add(point_double(G), G) == scalar_multiply(3, G)
     assert scalar_multiply(7, G) == point_add(scalar_multiply(3, G), scalar_multiply(4, G))
 
+    # Confirm fast Jacobian scalar_multiply matches textbook affine repeated addition
+    acc = INFINITY
+    for k in range(1, 21):
+        acc = point_add(acc, G)
+        assert scalar_multiply(k, G) == acc
 
-def test_ecdh_ecdsa_ecies_and_reference():
+    # Koblitz message-to-point embedding round-trips
+    for chunk in [b"", b"X", b"BRACU CampusCall 29B payload!"]:
+        assert len(chunk) <= MAX_EMBED_BYTES
+        pt = encode_bytes_to_point(chunk)
+        assert is_valid_point(pt) is True
+        assert decode_point_to_bytes(pt) == chunk
+
+    with pytest.raises(ValueError):
+        encode_bytes_to_point(b"A" * (MAX_EMBED_BYTES + 1))
+
+
+def test_ecc_elgamal_ecdh_ecdsa_and_reference():
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec as ref_ec
     from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
@@ -169,17 +193,30 @@ def test_ecdh_ecdsa_ecies_and_reference():
     alice_pub, alice_priv = generate_ecc_keypair()
     bob_pub, bob_priv = generate_ecc_keypair()
 
-    # ECDH agreement
+    # Pure asymmetric ECC ElGamal encryption / decryption (zero AES/XOR)
+    for payload in [b"", b"Exact 29-byte chunk test!!!!!", b"CampusCall Task Description - " * 6]:
+        ct1 = ecc_elgamal_encrypt(bob_pub, payload)
+        ct2 = ecc_elgamal_encrypt(bob_pub, payload)
+        assert ct1.startswith(b"ECEL")
+        assert ecc_elgamal_decrypt(bob_priv, ct1) == payload
+        assert ecc_elgamal_decrypt(bob_priv, ct2) == payload
+        if payload:
+            assert ct1 != ct2  # Fresh random scalar r per block
+
+    # Tampered / truncated / wrong header / wrong key rejections
+    sample_ct = ecc_elgamal_encrypt(bob_pub, b"Pure asymmetric ECC ElGamal")
+    with pytest.raises(ValueError):
+        ecc_elgamal_decrypt(bob_priv, b"BAD!" + sample_ct[4:])
+    with pytest.raises(ValueError):
+        ecc_elgamal_decrypt(bob_priv, sample_ct[:-5])
+    with pytest.raises(ValueError):
+        ecc_elgamal_decrypt(bob_priv, sample_ct[:-1] + bytes([sample_ct[-1] ^ 0x01]))
+    with pytest.raises(ValueError):
+        ecc_elgamal_decrypt(alice_priv, sample_ct)
+
+    # ECDH shared-secret agreement (key-exchange demonstration)
     assert compute_shared_secret(alice_priv, bob_pub) == compute_shared_secret(bob_priv, alice_pub)
     assert derive_shared_key(alice_priv, bob_pub) == derive_shared_key(bob_priv, alice_pub)
-
-    # ECIES encryption / decryption + tamper rejection
-    secret_dek = generate_dek()
-    env = ecies_encrypt(bob_pub, secret_dek)
-    assert ecies_decrypt(bob_priv, env) == secret_dek
-    with pytest.raises(Exception):
-        bad_env = env[:-1] + bytes([env[-1] ^ 0x01])
-        ecies_decrypt(bob_priv, bad_env)
 
     # ECDSA signing + verification + tamper rejection + encode/decode
     msg = b"CampusCall ECDSA signed payload"

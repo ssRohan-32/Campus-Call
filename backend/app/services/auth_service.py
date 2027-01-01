@@ -1,6 +1,6 @@
 """Authentication service integrated with:
 - Keyed HMAC-SHA256 blind indexes for username, email & student ID lookup
-- Hybrid RSA-OAEP-2048 + AES-256-GCM encryption of PII before DB storage
+- Pure from-scratch RSA-OAEP-2048 encryption of PII before DB storage (zero symmetric encryption)
 - Custom PBKDF2-HMAC-SHA256 password hashing (default 600,000 iterations)
 - Role HMAC integrity tags
 - Two-factor authentication (RFC 6238 TOTP) login challenges
@@ -193,7 +193,7 @@ def register_student(data: dict, ip_address: str | None = None, user_agent: str 
             conn=conn,
         )
 
-        # Hybrid RSA-OAEP-2048 + AES-256-GCM encryption of user identity
+        # Pure asymmetric RSA-OAEP-2048 encryption of user identity (zero symmetric encryption)
         store_encrypted_fields(
             "users",
             user_id,
@@ -238,7 +238,7 @@ def register_student(data: dict, ip_address: str | None = None, user_agent: str 
         create_notification(
             user_id,
             "Welcome to CampusCall!",
-            "Your BRAC University student account is active and protected with hybrid encryption."
+            "Your BRAC University student account is active and protected with pure asymmetric RSA-OAEP-2048 encryption."
             + (f" You received {welcome_bonus} welcome bonus points." if welcome_bonus > 0 else ""),
             "system",
             "/student/dashboard",

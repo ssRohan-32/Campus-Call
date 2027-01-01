@@ -2,7 +2,7 @@
 
 - Uses our explicit RFC 2104 ``hmac_sha1`` (standard authenticator-app compatibility
   for Google Authenticator / Authy / Microsoft Authenticator).
-- Stores TOTP secrets encrypted with our hybrid RSA-OAEP-2048 + AES-256-GCM envelope.
+- Stores TOTP secrets encrypted with our from-scratch chunked RSA-OAEP-2048 encryption.
 - Prevents OTP replay via ``totp_last_timestep`` tracking.
 - Enforces failed-attempt rate limiting / temporary lockout.
 - Generates hashed single-use recovery codes via custom HMAC/SHA-256.

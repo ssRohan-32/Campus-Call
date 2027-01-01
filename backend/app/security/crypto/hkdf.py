@@ -1,7 +1,7 @@
 """Custom RFC 5869 HKDF-SHA256 (Extract-and-Expand) implementation.
 
-Built directly on our explicit HMAC-SHA256 implementation. Used by ECDH/ECIES
-to derive strong symmetric AES-256-GCM keys from elliptic curve shared secrets.
+Built directly on our explicit HMAC-SHA256 implementation. Used exclusively by the
+ECDH shared-secret key-agreement demonstration (NOT for symmetric payload encryption).
 """
 from __future__ import annotations
 

@@ -1,20 +1,21 @@
-"""Hybrid encryption storage service, keyed HMAC blind indexes, and file encryption.
+"""Pure asymmetric encryption storage service, HMAC blind indexes & encrypted file uploads.
 
-Architecture:
-1. Generate random 256-bit DEK per field / file.
-2. Encrypt payload with AES-256-GCM (random 96-bit nonce, 128-bit auth tag, AAD).
-3. Wrap DEK using:
-   - RSA-OAEP-2048 (``rsa_encryption``) for user identity, profiles, TOTP secrets, files
-   - ECIES-P256    (``ecc_encryption``) for tasks, submissions, partners, notifications, logs, messages
-4. Compute canonical HMAC-SHA256 using dedicated integrity key.
-5. On read: verify HMAC-SHA256 FIRST (constant-time), unwrap DEK using the
-   recorded ``key_id``/``key_version``, then decrypt AES-256-GCM.
+ZERO symmetric encryption is used anywhere in this module:
+- ``rsa_encryption``  (from-scratch chunked **RSA-OAEP-2048**):
+    users, student_profiles, user_security (TOTP secrets), encrypted_files
+- ``ecc_encryption``  (from-scratch chunked **ECC ElGamal on NIST P-256**):
+    tasks, task_submissions, business_partners, notifications, activity_logs, contact_messages
+
+On every read:
+1. Verify canonical HMAC-SHA256 in constant time FIRST.
+2. Load the private key matching the recorded ``key_id`` / ``key_version`` (decrypting it
+   from ``crypto_keys`` via the external asymmetric RSA-2048 KEK in `.env`).
+3. Decrypt using RSA-OAEP-2048 or ECC ElGamal (NIST P-256).
 """
 from __future__ import annotations
 
 import base64
 import hashlib
-import os
 import secrets
 from pathlib import Path
 
@@ -22,17 +23,16 @@ from psycopg.types.json import Jsonb
 from werkzeug.utils import secure_filename
 
 from ...config import Config
-from ...db import execute, execute_returning, fetch_all, fetch_one
+from ...db import execute, fetch_all, fetch_one
 from ...errors import AppError, ValidationError
-from ..crypto.aes_encryption import aes_gcm_decrypt, aes_gcm_encrypt, generate_dek
-from ..crypto.ecies import ecies_decrypt, ecies_encrypt
-from ..crypto.hmac_sha256 import hmac_sha256_hex
-from ..crypto.rsa_oaep import rsa_oaep_decrypt, rsa_oaep_encrypt
+from ..crypto.ecc_elgamal import ecc_elgamal_decrypt, ecc_elgamal_encrypt
+from ..crypto.hmac_sha256 import constant_time_compare, hmac_sha256_hex
+from ..crypto.rsa_oaep import rsa_oaep_decrypt_chunked, rsa_oaep_encrypt_chunked
 from ..key_management.key_manager import get_active_key_meta, get_private_key, get_public_key
 from .audit_service import record_security_event
 from .integrity_service import compute_envelope_hmac, verify_envelope_hmac
 
-# Separate key purposes per entity domain
+# Strict separation of the two asymmetric encryption algorithms across domains
 ENTITY_KEY_PURPOSE = {
     "users": "rsa_encryption",
     "student_profiles": "rsa_encryption",
@@ -74,7 +74,7 @@ def encrypt_envelope(
     purpose_override: str | None = None,
     conn=None,
 ) -> dict:
-    """Build a complete hybrid-encrypted envelope (AES-256-GCM + RSA-OAEP / ECIES + HMAC-SHA256)."""
+    """Encrypt directly with pure asymmetric RSA-OAEP-2048 or ECC ElGamal NIST P-256 + HMAC-SHA256."""
     purpose = purpose_override or ENTITY_KEY_PURPOSE.get(entity_type, "ecc_encryption")
     key_meta = get_active_key_meta(purpose, conn=conn)
     key_id = key_meta["key_id"]
@@ -82,21 +82,18 @@ def encrypt_envelope(
     _, pub_obj = get_public_key(key_id, conn=conn)
 
     raw_bytes = plaintext.encode("utf-8") if isinstance(plaintext, str) else bytes(plaintext)
-    dek = generate_dek()
-    aad = f"{entity_type}:{entity_id}:{field_name}:v{key_version}".encode("utf-8")
-    ciphertext, nonce, tag = aes_gcm_encrypt(dek, raw_bytes, aad=aad)
+    label = f"{entity_type}:{entity_id}:{field_name}:v{key_version}".encode("utf-8")
 
     if purpose == "rsa_encryption":
-        wrapped_dek = rsa_oaep_encrypt(pub_obj, dek)
-        wrap_algorithm = "RSA-OAEP-SHA256"
+        ciphertext = rsa_oaep_encrypt_chunked(pub_obj, raw_bytes, label=label)
+        algorithm = "RSA-OAEP-2048"
+        scheme_marker = "OAEP-SHA256"
     else:
-        wrapped_dek = ecies_encrypt(pub_obj, dek)
-        wrap_algorithm = "ECIES-P256-HKDF-AES256GCM"
+        ciphertext = ecc_elgamal_encrypt(pub_obj, raw_bytes)
+        algorithm = "ECC-ELGAMAL-P256"
+        scheme_marker = "KOBLITZ-P256"
 
     ct_b64 = base64.b64encode(ciphertext).decode("ascii")
-    nonce_b64 = base64.b64encode(nonce).decode("ascii")
-    tag_b64 = base64.b64encode(tag).decode("ascii")
-    wdek_b64 = base64.b64encode(wrapped_dek).decode("ascii")
     meta = metadata or {}
 
     mac_hex = compute_envelope_hmac(
@@ -104,10 +101,10 @@ def encrypt_envelope(
         entity_id=str(entity_id),
         field_name=field_name,
         ciphertext_b64=ct_b64,
-        nonce_b64=nonce_b64,
-        auth_tag_b64=tag_b64,
-        algorithm="AES-256-GCM",
-        wrap_algorithm=wrap_algorithm,
+        nonce_b64="ASYM",
+        auth_tag_b64=scheme_marker,
+        algorithm=algorithm,
+        wrap_algorithm=algorithm,
         key_id=key_id,
         key_version=key_version,
         metadata=meta,
@@ -118,11 +115,11 @@ def encrypt_envelope(
         "entity_id": str(entity_id),
         "field_name": field_name,
         "ciphertext_b64": ct_b64,
-        "nonce_b64": nonce_b64,
-        "auth_tag_b64": tag_b64,
-        "wrapped_dek_b64": wdek_b64,
-        "algorithm": "AES-256-GCM",
-        "wrap_algorithm": wrap_algorithm,
+        "nonce_b64": "ASYM",
+        "auth_tag_b64": scheme_marker,
+        "wrapped_dek_b64": "DIRECT-ASYMMETRIC",
+        "algorithm": algorithm,
+        "wrap_algorithm": algorithm,
         "key_id": key_id,
         "key_version": key_version,
         "metadata_json": meta,
@@ -137,7 +134,7 @@ def decrypt_envelope(
     ip_address: str | None = None,
     conn=None,
 ) -> bytes:
-    """Verify HMAC-SHA256 FIRST, unwrap DEK with recorded key version, then decrypt AES-256-GCM."""
+    """Verify HMAC-SHA256 FIRST, then decrypt via recorded RSA-OAEP-2048 or ECC ElGamal key."""
     if not verify_envelope_hmac(envelope, actor_user_id=actor_user_id, ip_address=ip_address):
         raise IntegrityViolationError(
             f"HMAC verification failed for {envelope.get('entity_type')}:{envelope.get('entity_id')}.{envelope.get('field_name')}."
@@ -145,20 +142,12 @@ def decrypt_envelope(
 
     try:
         key_meta, priv_obj = get_private_key(envelope["key_id"], conn=conn)
-        raw_wrapped = base64.b64decode(envelope["wrapped_dek_b64"])
-        if key_meta["purpose"] == "rsa_encryption":
-            dek = rsa_oaep_decrypt(priv_obj, raw_wrapped)
-        else:
-            dek = ecies_decrypt(priv_obj, raw_wrapped)
+        raw_ct = base64.b64decode(envelope["ciphertext_b64"])
+        label = f"{envelope['entity_type']}:{envelope['entity_id']}:{envelope['field_name']}:v{envelope['key_version']}".encode("utf-8")
 
-        aad = f"{envelope['entity_type']}:{envelope['entity_id']}:{envelope['field_name']}:v{envelope['key_version']}".encode("utf-8")
-        return aes_gcm_decrypt(
-            dek,
-            base64.b64decode(envelope["ciphertext_b64"]),
-            base64.b64decode(envelope["nonce_b64"]),
-            base64.b64decode(envelope["auth_tag_b64"]),
-            aad=aad,
-        )
+        if key_meta["purpose"] == "rsa_encryption":
+            return rsa_oaep_decrypt_chunked(priv_obj, raw_ct, label=label)
+        return ecc_elgamal_decrypt(priv_obj, raw_ct)
     except IntegrityViolationError:
         raise
     except Exception as exc:
@@ -242,7 +231,6 @@ def load_encrypted_fields(
     ip_address: str | None = None,
     conn=None,
 ) -> dict[str, str]:
-    """Retrieve, HMAC-verify, and decrypt all protected fields for one entity."""
     rows = fetch_all(
         "SELECT * FROM encrypted_records WHERE entity_type = %s AND entity_id = %s",
         (entity_type, str(entity_id)),
@@ -262,7 +250,6 @@ def load_encrypted_fields_batch(
     ip_address: str | None = None,
     conn=None,
 ) -> dict[str, dict[str, str]]:
-    """Batch-load, HMAC-verify, and decrypt fields for multiple entity IDs."""
     if not entity_ids:
         return {}
     str_ids = [str(eid) for eid in set(entity_ids)]
@@ -289,7 +276,7 @@ def save_encrypted_upload(
     entity_id: int | None = None,
     conn=None,
 ) -> dict | None:
-    """Encrypt an uploaded file with AES-256-GCM + RSA-OAEP-2048 BEFORE writing to disk."""
+    """Encrypt uploaded file bytes with pure chunked RSA-OAEP-2048 BEFORE saving to disk."""
     if not file_storage or not file_storage.filename:
         return None
     original_name = secure_filename(file_storage.filename)
@@ -308,40 +295,27 @@ def save_encrypted_upload(
     file_id = f"f_{secrets.token_hex(12)}"
     mime_type = (file_storage.mimetype or "application/octet-stream")[:120]
 
-    # Encrypt file content with unique DEK wrapped by RSA-OAEP-2048
     key_meta = get_active_key_meta("rsa_encryption", conn=conn)
     key_id = key_meta["key_id"]
     key_version = int(key_meta["version"])
     _, pub_obj = get_public_key(key_id, conn=conn)
 
-    dek = generate_dek()
-    aad = f"encrypted_files:{file_id}:{subdir}:v{key_version}".encode("utf-8")
-    ciphertext, nonce, tag = aes_gcm_encrypt(dek, raw_bytes, aad=aad)
-    wrapped_dek = rsa_oaep_encrypt(pub_obj, dek)
-    wrap_algo = "RSA-OAEP-SHA256"
-
+    label = f"encrypted_files:{file_id}:{subdir}:v{key_version}".encode("utf-8")
+    ciphertext = rsa_oaep_encrypt_chunked(pub_obj, raw_bytes, label=label)
     ct_sha = hashlib.sha256(ciphertext).hexdigest()
-    nonce_b64 = base64.b64encode(nonce).decode("ascii")
-    tag_b64 = base64.b64encode(tag).decode("ascii")
-    wdek_b64 = base64.b64encode(wrapped_dek).decode("ascii")
 
-    # Encrypt original filename separately in envelope
-    name_env = encrypt_envelope(
-        "encrypted_files", file_id, "original_name", original_name, purpose_override="rsa_encryption", conn=conn
-    )
-    store_encrypted_fields(
-        "encrypted_files", file_id, {"original_name": original_name}, metadata={"subdir": subdir}, conn=conn
-    )
+    name_env = encrypt_envelope("encrypted_files", file_id, "original_name", original_name, purpose_override="rsa_encryption", conn=conn)
+    store_encrypted_fields("encrypted_files", file_id, {"original_name": original_name}, metadata={"subdir": subdir}, conn=conn)
 
     file_hmac = compute_envelope_hmac(
         entity_type="encrypted_files",
         entity_id=file_id,
         field_name="file_blob",
         ciphertext_b64=ct_sha,
-        nonce_b64=nonce_b64,
-        auth_tag_b64=tag_b64,
-        algorithm="AES-256-GCM",
-        wrap_algorithm=wrap_algo,
+        nonce_b64="ASYM",
+        auth_tag_b64="OAEP-SHA256",
+        algorithm="RSA-OAEP-2048",
+        wrap_algorithm="RSA-OAEP-2048",
         key_id=key_id,
         key_version=key_version,
         metadata={"subdir": subdir, "mime_type": mime_type},
@@ -349,8 +323,7 @@ def save_encrypted_upload(
 
     target_dir = Path(upload_root) / subdir
     target_dir.mkdir(parents=True, exist_ok=True)
-    enc_filename = f"{file_id}.enc"
-    target_path = target_dir / enc_filename
+    target_path = target_dir / f"{file_id}.enc"
     target_path.write_bytes(ciphertext)
 
     execute(
@@ -361,12 +334,11 @@ def save_encrypted_upload(
             nonce_b64, auth_tag_b64, wrapped_dek_b64, wrap_algorithm,
             key_id, key_version, hmac_sha256, size_bytes
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'ASYM', 'OAEP-SHA256', 'DIRECT-ASYMMETRIC', 'RSA-OAEP-2048', %s, %s, %s, %s)
         """,
         (
             file_id, subdir, owner_id, entity_type, entity_id,
             name_env["ciphertext_b64"], mime_type, str(target_path), ct_sha,
-            nonce_b64, tag_b64, wdek_b64, wrap_algo,
             key_id, key_version, file_hmac, len(raw_bytes),
         ),
         conn=conn,
@@ -381,7 +353,7 @@ def save_encrypted_upload(
 
 
 def read_encrypted_upload(file_id: str, actor_user_id: int | None = None, ip_address: str | None = None) -> tuple[bytes, str, str]:
-    """Verify HMAC + decrypt an encrypted file blob from disk."""
+    """Verify HMAC + decrypt an RSA-OAEP-2048 encrypted file blob from disk."""
     row = fetch_one("SELECT * FROM encrypted_files WHERE file_id = %s", (file_id,))
     if not row:
         raise AppError("File not found.", 404, "NOT_FOUND")
@@ -392,21 +364,19 @@ def read_encrypted_upload(file_id: str, actor_user_id: int | None = None, ip_add
     ciphertext = p.read_bytes()
     actual_sha = hashlib.sha256(ciphertext).hexdigest()
 
-    # Check both ciphertext digest and record HMAC
     expected_mac = compute_envelope_hmac(
         entity_type="encrypted_files",
         entity_id=file_id,
         field_name="file_blob",
         ciphertext_b64=actual_sha,
-        nonce_b64=row["nonce_b64"],
+        nonce_b64="ASYM",
         auth_tag_b64=row["auth_tag_b64"],
-        algorithm="AES-256-GCM",
+        algorithm="RSA-OAEP-2048",
         wrap_algorithm=row["wrap_algorithm"],
         key_id=row["key_id"],
         key_version=int(row["key_version"]),
         metadata={"subdir": row["subdir"], "mime_type": row["mime_type"]},
     )
-    from ..crypto.hmac_sha256 import constant_time_compare
     if actual_sha != row["ciphertext_sha256"] or not constant_time_compare(expected_mac, row["hmac_sha256"]):
         record_security_event(
             event_type="hmac_verification_failed",
@@ -419,15 +389,8 @@ def read_encrypted_upload(file_id: str, actor_user_id: int | None = None, ip_add
         raise IntegrityViolationError("Encrypted file failed integrity verification.")
 
     _, priv_obj = get_private_key(row["key_id"])
-    dek = rsa_oaep_decrypt(priv_obj, base64.b64decode(row["wrapped_dek_b64"]))
-    aad = f"encrypted_files:{file_id}:{row['subdir']}:v{row['key_version']}".encode("utf-8")
-    plaintext = aes_gcm_decrypt(
-        dek,
-        ciphertext,
-        base64.b64decode(row["nonce_b64"]),
-        base64.b64decode(row["auth_tag_b64"]),
-        aad=aad,
-    )
+    label = f"encrypted_files:{file_id}:{row['subdir']}:v{row['key_version']}".encode("utf-8")
+    plaintext = rsa_oaep_decrypt_chunked(priv_obj, ciphertext, label=label)
+
     name_fields = load_encrypted_fields("encrypted_files", file_id, actor_user_id=actor_user_id, ip_address=ip_address)
-    filename = name_fields.get("original_name", f"{file_id}.bin")
-    return plaintext, filename, row["mime_type"]
+    return plaintext, name_fields.get("original_name", f"{file_id}.bin"), row["mime_type"]

@@ -1,5 +1,5 @@
-"""Admin service integrated with hybrid encryption, PBKDF2-HMAC-SHA256,
-role HMAC protection, blind indexes, and security audit logging.
+"""Admin service integrated with pure asymmetric encryption (RSA-OAEP-2048 / ECC-ElGamal-P256),
+PBKDF2-HMAC-SHA256, role HMAC protection, blind indexes, and security audit logging.
 """
 from __future__ import annotations
 

@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS user_security (
 CREATE INDEX IF NOT EXISTS idx_user_sec_email_bi ON user_security(email_blind_index);
 CREATE INDEX IF NOT EXISTS idx_user_sec_username_bi ON user_security(username_blind_index);
 
--- 4. Field-Level Hybrid Encrypted Records (AES-256-GCM + RSA-OAEP / ECIES-P256 + HMAC-SHA256)
+-- 4. Field-Level Pure Asymmetric Encrypted Records (RSA-OAEP-2048 / ECC-ELGAMAL-P256 + HMAC-SHA256)
 CREATE TABLE IF NOT EXISTS encrypted_records (
     id                  SERIAL PRIMARY KEY,
     entity_type         VARCHAR(48) NOT NULL,
@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS encrypted_records (
     nonce_b64           VARCHAR(32) NOT NULL,
     auth_tag_b64        VARCHAR(32) NOT NULL,
     wrapped_dek_b64     TEXT NOT NULL,
-    algorithm           VARCHAR(32) NOT NULL DEFAULT 'AES-256-GCM',
+    algorithm           VARCHAR(32) NOT NULL DEFAULT 'RSA-OAEP-2048',
     wrap_algorithm      VARCHAR(40) NOT NULL,
     key_id              VARCHAR(80) NOT NULL REFERENCES crypto_keys(key_id) ON DELETE RESTRICT,
     key_version         INTEGER NOT NULL,

@@ -1,11 +1,13 @@
-"""Controlled cryptographic key storage, versioning, and KEK protection.
+"""Controlled cryptographic key storage, distribution, versioning, and RSA-KEK protection.
 
-- Private keys are NEVER returned from public/API metadata helpers.
-- Private keys are NEVER logged.
-- Private keys are encrypted at rest using AES-256-GCM with an external
-  256-bit Key Encryption Key (``CRYPTO_KEK_HEX``) stored outside PostgreSQL.
-- Each encrypted private key row is also protected with HMAC-SHA256 using the
-  dedicated integrity key (``CRYPTO_HMAC_KEY_HEX``).
+ZERO symmetric encryption is used:
+- Every RSA & ECC private key stored in PostgreSQL ``crypto_keys`` is encrypted at rest
+  using a separate external asymmetric **RSA-2048 KEK keypair** stored outside PostgreSQL
+  in environment variables (``CRYPTO_KEK_RSA_PUB_B64`` / ``CRYPTO_KEK_RSA_PRIV_B64``) via
+  our from-scratch chunked RSAES-OAEP-SHA256.
+- Each key row is also protected by HMAC-SHA256 (``CRYPTO_HMAC_KEY_HEX``).
+- Private keys are NEVER exposed through APIs or logged.
+- Public keys can be distributed cleanly via ``list_public_keys()``.
 """
 from __future__ import annotations
 
@@ -16,14 +18,13 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from ...config import Config
-from ...db import execute, execute_returning, fetch_all, fetch_one, get_conn
-from ..crypto.aes_encryption import aes_gcm_decrypt, aes_gcm_encrypt
+from ...db import execute_returning, fetch_all, fetch_one
 from ..crypto.ecc import ECPoint
 from ..crypto.hmac_sha256 import hmac_sha256_hex, verify_hmac_sha256
 from ..crypto.rsa import RSAPrivateKey, RSAPublicKey
+from ..crypto.rsa_oaep import rsa_oaep_decrypt_chunked, rsa_oaep_encrypt_chunked
 from .key_generator import PURPOSE_SPECS, generate_keypair_for_purpose
 
-# Small in-process cache of decrypted private keys (never persisted outside memory)
 _PRIVATE_KEY_CACHE: dict[str, Any] = {}
 _PUBLIC_KEY_CACHE: dict[str, Any] = {}
 
@@ -33,21 +34,26 @@ def clear_key_cache():
     _PUBLIC_KEY_CACHE.clear()
 
 
-def _get_kek_bytes() -> bytes:
-    kek_hex = Config.CRYPTO_KEK_HEX
-    if not kek_hex or len(kek_hex) != 64:
-        raise RuntimeError(
-            "CRYPTO_KEK_HEX must be a 64-character hex string (256-bit key) in environment."
-        )
-    return bytes.fromhex(kek_hex)
+def _get_kek_public_key() -> RSAPublicKey:
+    b64 = Config.CRYPTO_KEK_RSA_PUB_B64
+    if not b64:
+        raise RuntimeError("CRYPTO_KEK_RSA_PUB_B64 missing from environment (.env).")
+    data = json.loads(base64.b64decode(b64).decode("utf-8"))
+    return RSAPublicKey.from_dict(data)
+
+
+def _get_kek_private_key() -> RSAPrivateKey:
+    b64 = Config.CRYPTO_KEK_RSA_PRIV_B64
+    if not b64:
+        raise RuntimeError("CRYPTO_KEK_RSA_PRIV_B64 missing from environment (.env).")
+    data = json.loads(base64.b64decode(b64).decode("utf-8"))
+    return RSAPrivateKey.from_dict(data)
 
 
 def _get_hmac_key_bytes() -> bytes:
     hk_hex = Config.CRYPTO_HMAC_KEY_HEX
     if not hk_hex or len(hk_hex) != 64:
-        raise RuntimeError(
-            "CRYPTO_HMAC_KEY_HEX must be a 64-character hex string (256-bit key) in environment."
-        )
+        raise RuntimeError("CRYPTO_HMAC_KEY_HEX must be a 64-character hex string in environment.")
     return bytes.fromhex(hk_hex)
 
 
@@ -57,8 +63,7 @@ def _key_row_mac_message(
     purpose: str,
     version: int,
     enc_priv_b64: str,
-    nonce_b64: str,
-    tag_b64: str,
+    wrap_marker: str,
 ) -> bytes:
     canonical = json.dumps(
         {
@@ -68,8 +73,7 @@ def _key_row_mac_message(
             "purpose": purpose,
             "version": int(version),
             "encrypted_private_key": enc_priv_b64,
-            "priv_nonce": nonce_b64,
-            "priv_tag": tag_b64,
+            "kek_scheme": wrap_marker,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -78,15 +82,15 @@ def _key_row_mac_message(
 
 
 def _wrap_private_key(key_bundle: dict) -> tuple[str, str, str, str]:
-    kek = _get_kek_bytes()
+    """Encrypt a private key JSON payload using external asymmetric RSA-OAEP-2048 KEK."""
+    kek_pub = _get_kek_public_key()
     hmac_key = _get_hmac_key_bytes()
     raw_priv = json.dumps(key_bundle["private_key"], sort_keys=True, separators=(",", ":")).encode("utf-8")
-    aad = f"{key_bundle['key_id']}|{key_bundle['purpose']}|v{key_bundle['version']}".encode("utf-8")
+    label = f"{key_bundle['key_id']}|{key_bundle['purpose']}|v{key_bundle['version']}".encode("utf-8")
 
-    ct, nonce, tag = aes_gcm_encrypt(kek, raw_priv, aad=aad)
+    ct = rsa_oaep_encrypt_chunked(kek_pub, raw_priv, label=label)
     enc_b64 = base64.b64encode(ct).decode("ascii")
-    nonce_b64 = base64.b64encode(nonce).decode("ascii")
-    tag_b64 = base64.b64encode(tag).decode("ascii")
+    wrap_marker = "RSA-OAEP-2048-KEK"
     mac_hex = hmac_sha256_hex(
         hmac_key,
         _key_row_mac_message(
@@ -95,35 +99,34 @@ def _wrap_private_key(key_bundle: dict) -> tuple[str, str, str, str]:
             key_bundle["purpose"],
             key_bundle["version"],
             enc_b64,
-            nonce_b64,
-            tag_b64,
+            wrap_marker,
         ),
     )
-    return enc_b64, nonce_b64, tag_b64, mac_hex
+    # Reuse priv_nonce / priv_tag columns to record asymmetric KEK metadata cleanly (zero AES!)
+    return enc_b64, wrap_marker, "OAEP-SHA256", mac_hex
 
 
 def _unwrap_private_key(row: dict) -> dict:
+    """Verify HMAC-SHA256 first, then decrypt private key via external RSA-OAEP-2048 KEK."""
     hmac_key = _get_hmac_key_bytes()
+    wrap_marker = row["priv_nonce"]
     msg = _key_row_mac_message(
         row["key_id"],
         row["algorithm"],
         row["purpose"],
         row["version"],
         row["encrypted_private_key"],
-        row["priv_nonce"],
-        row["priv_tag"],
+        wrap_marker,
     )
     if not verify_hmac_sha256(hmac_key, msg, row["priv_hmac"]):
         raise RuntimeError(f"HMAC integrity check failed for stored private key '{row['key_id']}'.")
 
-    kek = _get_kek_bytes()
-    aad = f"{row['key_id']}|{row['purpose']}|v{row['version']}".encode("utf-8")
-    plaintext = aes_gcm_decrypt(
-        kek,
+    kek_priv = _get_kek_private_key()
+    label = f"{row['key_id']}|{row['purpose']}|v{row['version']}".encode("utf-8")
+    plaintext = rsa_oaep_decrypt_chunked(
+        kek_priv,
         base64.b64decode(row["encrypted_private_key"]),
-        base64.b64decode(row["priv_nonce"]),
-        base64.b64decode(row["priv_tag"]),
-        aad=aad,
+        label=label,
     )
     return json.loads(plaintext.decode("utf-8"))
 
@@ -141,7 +144,7 @@ def _deserialize_private(purpose: str, priv_dict: dict):
 
 
 def store_generated_key(key_bundle: dict, status: str = "active", conn=None) -> dict:
-    enc_b64, nonce_b64, tag_b64, mac_hex = _wrap_private_key(key_bundle)
+    enc_b64, wrap_marker, tag_marker, mac_hex = _wrap_private_key(key_bundle)
     activated_sql = "NOW()" if status == "active" else "NULL"
     row = execute_returning(
         f"""
@@ -160,8 +163,8 @@ def store_generated_key(key_bundle: dict, status: str = "active", conn=None) -> 
             key_bundle["version"],
             Jsonb(key_bundle["public_key"]),
             enc_b64,
-            nonce_b64,
-            tag_b64,
+            wrap_marker,
+            tag_marker,
             mac_hex,
             status,
         ),
@@ -172,7 +175,7 @@ def store_generated_key(key_bundle: dict, status: str = "active", conn=None) -> 
 
 
 def ensure_initial_keys(rsa_bits: int = 2048) -> list[dict]:
-    """Idempotently initialize active v1 key pairs for all three purposes."""
+    """Idempotently initialize active asymmetric key pairs for all three purposes."""
     created = []
     for purpose in PURPOSE_SPECS:
         existing = fetch_one(
@@ -248,12 +251,12 @@ def get_private_key(key_id: str, conn=None):
 
 
 def list_key_metadata() -> list[dict]:
-    """Return ONLY safe metadata (NEVER encrypted_private_key, nonce, tag, or HMAC)."""
+    """Return ONLY safe metadata (NEVER private key material)."""
     rows = fetch_all(
         """
         SELECT
             key_id, algorithm, purpose, version, status,
-            public_key_json, created_at, activated_at, retired_at,
+            public_key_json, priv_nonce AS kek_protection, created_at, activated_at, retired_at,
             (SELECT COUNT(*)::int FROM encrypted_records er WHERE er.key_id = crypto_keys.key_id) AS record_count
         FROM crypto_keys
         ORDER BY purpose ASC, version DESC
@@ -274,6 +277,7 @@ def list_key_metadata() -> list[dict]:
                 "purpose": r["purpose"],
                 "version": int(r["version"]),
                 "status": r["status"],
+                "kek_protection": r["kek_protection"],
                 "public_fingerprint": fingerprint_hint,
                 "record_count": int(r["record_count"] or 0),
                 "created_at": r["created_at"].isoformat() if r["created_at"] else None,
@@ -282,3 +286,26 @@ def list_key_metadata() -> list[dict]:
             }
         )
     return items
+
+
+def list_public_keys() -> list[dict]:
+    """Public key distribution endpoint payload (active public keys ONLY — never private keys)."""
+    rows = fetch_all(
+        """
+        SELECT key_id, algorithm, purpose, version, status, public_key_json, activated_at
+        FROM crypto_keys
+        WHERE status = 'active'
+        ORDER BY purpose ASC
+        """
+    )
+    return [
+        {
+            "key_id": r["key_id"],
+            "algorithm": r["algorithm"],
+            "purpose": r["purpose"],
+            "version": int(r["version"]),
+            "public_key": r["public_key_json"],
+            "activated_at": r["activated_at"].isoformat() if r["activated_at"] else None,
+        }
+        for r in rows
+    ]

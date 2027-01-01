@@ -1,5 +1,6 @@
-"""Key rotation procedure that FULLY re-encrypts (fresh DEK, fresh nonce, new AAD,
-new wrapped DEK, new HMAC-SHA256) and verifies existing records before retiring old keys.
+"""Pure asymmetric key rotation: re-encrypts & verifies records with fresh randomness
+under the new RSA-OAEP-2048 or ECC-ElGamal-P256 key before retiring the old key.
+ZERO symmetric encryption used.
 """
 from __future__ import annotations
 
@@ -10,9 +11,8 @@ from pathlib import Path
 from psycopg.types.json import Jsonb
 
 from ...db import execute, execute_returning, fetch_all, fetch_one, get_conn
-from ..crypto.aes_encryption import aes_gcm_decrypt, aes_gcm_encrypt, generate_dek
-from ..crypto.ecies import ecies_decrypt, ecies_encrypt
-from ..crypto.rsa_oaep import rsa_oaep_decrypt, rsa_oaep_encrypt
+from ..crypto.ecc_elgamal import ecc_elgamal_decrypt, ecc_elgamal_encrypt
+from ..crypto.rsa_oaep import rsa_oaep_decrypt_chunked, rsa_oaep_encrypt_chunked
 from ..services.audit_service import record_security_event
 from ..services.integrity_service import compute_envelope_hmac, verify_envelope_hmac
 from .key_generator import PURPOSE_SPECS, generate_keypair_for_purpose
@@ -25,17 +25,16 @@ from .key_manager import (
 )
 
 
-def _unwrap_dek(purpose: str, wrapped_b64: str, priv_obj) -> bytes:
-    raw = base64.b64decode(wrapped_b64)
+def _asym_decrypt(purpose: str, ciphertext: bytes, priv_obj, label: bytes = b"") -> bytes:
     if purpose == "rsa_encryption":
-        return rsa_oaep_decrypt(priv_obj, raw)
-    return ecies_decrypt(priv_obj, raw)
+        return rsa_oaep_decrypt_chunked(priv_obj, ciphertext, label=label)
+    return ecc_elgamal_decrypt(priv_obj, ciphertext)
 
 
-def _wrap_dek(purpose: str, dek: bytes, pub_obj) -> tuple[bytes, str]:
+def _asym_encrypt(purpose: str, plaintext: bytes, pub_obj, label: bytes = b"") -> tuple[bytes, str, str]:
     if purpose == "rsa_encryption":
-        return rsa_oaep_encrypt(pub_obj, dek), "RSA-OAEP-SHA256"
-    return ecies_encrypt(pub_obj, dek), "ECIES-P256-HKDF-AES256GCM"
+        return rsa_oaep_encrypt_chunked(pub_obj, plaintext, label=label), "RSA-OAEP-2048", "OAEP-SHA256"
+    return ecc_elgamal_encrypt(pub_obj, plaintext), "ECC-ELGAMAL-P256", "KOBLITZ-P256"
 
 
 def _reencrypt_envelope_dict(
@@ -55,44 +54,28 @@ def _reencrypt_envelope_dict(
     field_name = override_field_name or env["field_name"]
     old_version = int(env["key_version"])
 
-    # 1. Decrypt existing DEK & AES-256-GCM payload with old key version + old AAD
-    old_dek = _unwrap_dek(purpose, env["wrapped_dek_b64"], old_priv)
-    old_aad = f"{entity_type}:{entity_id}:{field_name}:v{old_version}".encode("utf-8")
-    plaintext = aes_gcm_decrypt(
-        old_dek,
-        base64.b64decode(env["ciphertext_b64"]),
-        base64.b64decode(env["nonce_b64"]),
-        base64.b64decode(env["auth_tag_b64"]),
-        aad=old_aad,
-    )
+    old_label = f"{entity_type}:{entity_id}:{field_name}:v{old_version}".encode("utf-8")
+    plaintext = _asym_decrypt(purpose, base64.b64decode(env["ciphertext_b64"]), old_priv, label=old_label)
 
-    # 2. Generate brand-new 256-bit DEK & nonce, re-encrypt with new key version AAD
-    new_dek = generate_dek()
-    new_aad = f"{entity_type}:{entity_id}:{field_name}:v{new_version}".encode("utf-8")
-    new_ct, new_nonce, new_tag = aes_gcm_encrypt(new_dek, plaintext, aad=new_aad)
-    new_wrapped, wrap_algo = _wrap_dek(purpose, new_dek, new_pub)
+    new_label = f"{entity_type}:{entity_id}:{field_name}:v{new_version}".encode("utf-8")
+    new_ct, algo_name, scheme_marker = _asym_encrypt(purpose, plaintext, new_pub, label=new_label)
 
-    # 3. Immediately verify full round-trip decryption with NEW private key before committing!
-    check_dek = _unwrap_dek(purpose, base64.b64encode(new_wrapped).decode("ascii"), new_priv)
-    check_pt = aes_gcm_decrypt(check_dek, new_ct, new_nonce, new_tag, aad=new_aad)
+    # Verify full round-trip decryption with NEW private key before committing!
+    check_pt = _asym_decrypt(purpose, new_ct, new_priv, label=new_label)
     if check_pt != plaintext:
         raise RuntimeError(f"Post-rotation verification failed for {entity_type}:{entity_id}.{field_name}.")
 
     ct_b64 = base64.b64encode(new_ct).decode("ascii")
-    nonce_b64 = base64.b64encode(new_nonce).decode("ascii")
-    tag_b64 = base64.b64encode(new_tag).decode("ascii")
-    wdek_b64 = base64.b64encode(new_wrapped).decode("ascii")
     meta = env.get("metadata_json") or {}
-
     new_hmac = compute_envelope_hmac(
         entity_type=entity_type,
         entity_id=entity_id,
         field_name=field_name,
         ciphertext_b64=ct_b64,
-        nonce_b64=nonce_b64,
-        auth_tag_b64=tag_b64,
-        algorithm="AES-256-GCM",
-        wrap_algorithm=wrap_algo,
+        nonce_b64="ASYM",
+        auth_tag_b64=scheme_marker,
+        algorithm=algo_name,
+        wrap_algorithm=algo_name,
         key_id=new_key_id,
         key_version=new_version,
         metadata=meta,
@@ -102,10 +85,11 @@ def _reencrypt_envelope_dict(
     updated.update(
         {
             "ciphertext_b64": ct_b64,
-            "nonce_b64": nonce_b64,
-            "auth_tag_b64": tag_b64,
-            "wrapped_dek_b64": wdek_b64,
-            "wrap_algorithm": wrap_algo,
+            "nonce_b64": "ASYM",
+            "auth_tag_b64": scheme_marker,
+            "wrapped_dek_b64": "DIRECT-ASYMMETRIC",
+            "algorithm": algo_name,
+            "wrap_algorithm": algo_name,
             "key_id": new_key_id,
             "key_version": new_version,
             "hmac_sha256": new_hmac,
@@ -128,10 +112,7 @@ def rotate_key(
     old_key_id = old_meta["key_id"]
     old_version = int(old_meta["version"])
 
-    max_row = fetch_one(
-        "SELECT COALESCE(MAX(version), 0) AS max_v FROM crypto_keys WHERE purpose = %s",
-        (purpose,),
-    )
+    max_row = fetch_one("SELECT COALESCE(MAX(version), 0) AS max_v FROM crypto_keys WHERE purpose = %s", (purpose,))
     new_version = int(max_row["max_v"]) + 1
     new_bundle = generate_keypair_for_purpose(purpose, new_version, rsa_bits=rsa_bits)
 
@@ -147,36 +128,25 @@ def rotate_key(
             _, new_pub = get_public_key(new_key_id, conn=conn)
             _, new_priv = get_private_key(new_key_id, conn=conn)
 
-            # 1. Re-encrypt & verify all encrypted_records bound to old_key_id
-            rows = fetch_all(
-                "SELECT * FROM encrypted_records WHERE key_id = %s FOR UPDATE",
-                (old_key_id,),
-                conn=conn,
-            )
+            # 1. Re-encrypt & verify encrypted_records bound to old_key_id
+            rows = fetch_all("SELECT * FROM encrypted_records WHERE key_id = %s FOR UPDATE", (old_key_id,), conn=conn)
             for row in rows:
                 if not verify_envelope_hmac(row):
                     raise RuntimeError(
                         f"Aborting rotation: HMAC check failed on {row['entity_type']}:{row['entity_id']}.{row['field_name']}."
                     )
-                upd = _reencrypt_envelope_dict(
-                    purpose, row, old_priv, new_key_id, new_version, new_pub, new_priv
-                )
+                upd = _reencrypt_envelope_dict(purpose, row, old_priv, new_key_id, new_version, new_pub, new_priv)
                 execute(
                     """
                     UPDATE encrypted_records
-                    SET ciphertext_b64 = %s,
-                        nonce_b64 = %s,
-                        auth_tag_b64 = %s,
-                        wrapped_dek_b64 = %s,
-                        wrap_algorithm = %s,
-                        key_id = %s,
-                        key_version = %s,
-                        hmac_sha256 = %s
-                    WHERE id = %s
+                    SET ciphertext_b64=%s, nonce_b64=%s, auth_tag_b64=%s,
+                        wrapped_dek_b64=%s, algorithm=%s, wrap_algorithm=%s,
+                        key_id=%s, key_version=%s, hmac_sha256=%s
+                    WHERE id=%s
                     """,
                     (
                         upd["ciphertext_b64"], upd["nonce_b64"], upd["auth_tag_b64"],
-                        upd["wrapped_dek_b64"], upd["wrap_algorithm"],
+                        upd["wrapped_dek_b64"], upd["algorithm"], upd["wrap_algorithm"],
                         new_key_id, new_version, upd["hmac_sha256"], row["id"],
                     ),
                     conn=conn,
@@ -184,48 +154,30 @@ def rotate_key(
                 reencrypted += 1
                 verified += 1
 
-            # 2. Re-encrypt & verify encrypted_files bound to old_key_id
-            file_rows = fetch_all(
-                "SELECT * FROM encrypted_files WHERE key_id = %s FOR UPDATE",
-                (old_key_id,),
-                conn=conn,
-            )
+            # 2. Re-encrypt & verify encrypted_files bound to old_key_id (chunked RSA-OAEP-2048)
+            file_rows = fetch_all("SELECT * FROM encrypted_files WHERE key_id = %s FOR UPDATE", (old_key_id,), conn=conn)
             for frow in file_rows:
                 p = Path(frow["storage_path"])
                 if not p.exists():
                     continue
-                old_ct = p.read_bytes()
-                old_dek = _unwrap_dek(purpose, frow["wrapped_dek_b64"], old_priv)
-                old_aad = f"encrypted_files:{frow['file_id']}:{frow['subdir']}:v{frow['key_version']}".encode("utf-8")
-                pt_bytes = aes_gcm_decrypt(
-                    old_dek,
-                    old_ct,
-                    base64.b64decode(frow["nonce_b64"]),
-                    base64.b64decode(frow["auth_tag_b64"]),
-                    aad=old_aad,
-                )
-                new_dek = generate_dek()
-                new_aad = f"encrypted_files:{frow['file_id']}:{frow['subdir']}:v{new_version}".encode("utf-8")
-                new_ct, new_nonce, new_tag = aes_gcm_encrypt(new_dek, pt_bytes, aad=new_aad)
-                new_wrapped, wrap_algo = _wrap_dek(purpose, new_dek, new_pub)
-                # Verify round-trip before overwriting blob
-                chk_dek = _unwrap_dek(purpose, base64.b64encode(new_wrapped).decode("ascii"), new_priv)
-                if aes_gcm_decrypt(chk_dek, new_ct, new_nonce, new_tag, aad=new_aad) != pt_bytes:
+                old_label = f"encrypted_files:{frow['file_id']}:{frow['subdir']}:v{frow['key_version']}".encode("utf-8")
+                pt_bytes = _asym_decrypt(purpose, p.read_bytes(), old_priv, label=old_label)
+                new_label = f"encrypted_files:{frow['file_id']}:{frow['subdir']}:v{new_version}".encode("utf-8")
+                new_ct, algo_name, scheme_marker = _asym_encrypt(purpose, pt_bytes, new_pub, label=new_label)
+                if _asym_decrypt(purpose, new_ct, new_priv, label=new_label) != pt_bytes:
                     raise RuntimeError(f"Post-rotation file verification failed for {frow['file_id']}.")
                 p.write_bytes(new_ct)
 
                 new_sha = hashlib.sha256(new_ct).hexdigest()
-                nonce_b64 = base64.b64encode(new_nonce).decode("ascii")
-                tag_b64 = base64.b64encode(new_tag).decode("ascii")
                 file_mac = compute_envelope_hmac(
                     entity_type="encrypted_files",
                     entity_id=frow["file_id"],
                     field_name="file_blob",
                     ciphertext_b64=new_sha,
-                    nonce_b64=nonce_b64,
-                    auth_tag_b64=tag_b64,
-                    algorithm="AES-256-GCM",
-                    wrap_algorithm=wrap_algo,
+                    nonce_b64="ASYM",
+                    auth_tag_b64=scheme_marker,
+                    algorithm=algo_name,
+                    wrap_algorithm=algo_name,
                     key_id=new_key_id,
                     key_version=new_version,
                     metadata={"subdir": frow["subdir"], "mime_type": frow["mime_type"]},
@@ -233,27 +185,19 @@ def rotate_key(
                 execute(
                     """
                     UPDATE encrypted_files
-                    SET ciphertext_sha256 = %s,
-                        nonce_b64 = %s,
-                        auth_tag_b64 = %s,
-                        wrapped_dek_b64 = %s,
-                        wrap_algorithm = %s,
-                        key_id = %s,
-                        key_version = %s,
-                        hmac_sha256 = %s
-                    WHERE id = %s
+                    SET ciphertext_sha256=%s, nonce_b64='ASYM', auth_tag_b64=%s,
+                        wrapped_dek_b64='DIRECT-ASYMMETRIC', wrap_algorithm=%s,
+                        key_id=%s, key_version=%s, hmac_sha256=%s
+                    WHERE id=%s
                     """,
-                    (new_sha, nonce_b64, tag_b64, base64.b64encode(new_wrapped).decode("ascii"), wrap_algo, new_key_id, new_version, file_mac, frow["id"]),
+                    (new_sha, scheme_marker, algo_name, new_key_id, new_version, file_mac, frow["id"]),
                     conn=conn,
                 )
                 reencrypted += 1
                 verified += 1
 
-            # 3. Re-encrypt & verify TOTP secrets in user_security bound to old_key_id
-            sec_rows = fetch_all(
-                "SELECT user_id, totp_secret_enc, totp_pending_secret_enc FROM user_security FOR UPDATE",
-                conn=conn,
-            )
+            # 3. Re-encrypt & verify TOTP secrets in user_security
+            sec_rows = fetch_all("SELECT user_id, totp_secret_enc, totp_pending_secret_enc FROM user_security FOR UPDATE", conn=conn)
             for srow in sec_rows:
                 for col in ("totp_secret_enc", "totp_pending_secret_enc"):
                     env = srow.get(col)
@@ -264,19 +208,11 @@ def rotate_key(
                             override_entity_id=str(srow["user_id"]),
                             override_field_name=col,
                         )
-                        execute(
-                            f"UPDATE user_security SET {col} = %s WHERE user_id = %s",
-                            (Jsonb(upd), srow["user_id"]),
-                            conn=conn,
-                        )
+                        execute(f"UPDATE user_security SET {col} = %s WHERE user_id = %s", (Jsonb(upd), srow["user_id"]), conn=conn)
                         reencrypted += 1
                         verified += 1
 
-        execute(
-            "UPDATE crypto_keys SET status = 'retired', retired_at = NOW() WHERE key_id = %s",
-            (old_key_id,),
-            conn=conn,
-        )
+        execute("UPDATE crypto_keys SET status = 'retired', retired_at = NOW() WHERE key_id = %s", (old_key_id,), conn=conn)
 
         hist = execute_returning(
             """
@@ -291,7 +227,6 @@ def rotate_key(
             (purpose, old_key_id, new_key_id, reencrypted, verified, initiated_by, notes or f"Rotated {purpose} v{old_version} -> v{new_version}."),
             conn=conn,
         )
-
         record_security_event(
             event_type="key_rotated",
             outcome="success",

@@ -106,6 +106,7 @@ export default function SecurityDashboardPage() {
     { key: 'algorithm', header: 'Algorithm', render: (k) => <Badge tone="sky">{k.algorithm}</Badge> },
     { key: 'version', header: 'Ver', render: (k) => <span className="font-bold">v{k.version}</span> },
     { key: 'fp', header: 'Public Metadata', render: (k) => <span className="font-mono text-[11px] text-slate-500">{k.public_fingerprint}</span> },
+    { key: 'kek', header: 'KEK Protection', render: (k) => <span className="font-mono text-[11px] text-navy-700">{k.kek_protection || 'RSA-OAEP-2048-KEK'}</span> },
     { key: 'records', header: 'Records', render: (k) => <span className="text-xs font-semibold">{formatPoints(k.record_count)}</span> },
     { key: 'status', header: 'Status', render: (k) => <Badge tone={k.status === 'active' ? 'green' : 'slate'}>{k.status.toUpperCase()}</Badge> },
     {
@@ -149,8 +150,8 @@ export default function SecurityDashboardPage() {
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <StatCard label="Encrypted Field Envelopes" value={formatPoints(s.total_encrypted_records)} subtitle="AES-256-GCM + RSA-OAEP / ECIES-P256" icon={Database} tone="navy" />
-        <StatCard label="Encrypted Uploaded Files" value={formatPoints(s.total_encrypted_files)} subtitle="Protected behind authorized download endpoint" icon={FileLock2} tone="sky" />
+        <StatCard label="Encrypted Field Envelopes" value={formatPoints(s.total_encrypted_records)} subtitle="RSA-OAEP-2048 & ECC ElGamal P-256" icon={Database} tone="navy" />
+        <StatCard label="Encrypted Uploaded Files" value={formatPoints(s.total_encrypted_files)} subtitle="Chunked RSA-OAEP-2048 behind auth endpoint" icon={FileLock2} tone="sky" />
       </div>
 
       {/* Cryptographic Keys Metadata */}
@@ -160,7 +161,10 @@ export default function SecurityDashboardPage() {
             <Key className="h-5 w-5 text-skyaccent-600" /> Cryptographic Keys (Metadata Only)
           </h2>
           <p className="text-xs text-slate-500">
-            Private keys are encrypted at rest with external env KEK (CRYPTO_KEK_HEX) and are never returned by APIs.
+            Private keys are encrypted at rest with an external asymmetric RSA-2048 KEK keypair in .env (zero symmetric encryption) and are never returned by APIs.{' '}
+            <a href="/api/security/keys/public" target="_blank" rel="noreferrer" className="font-semibold text-skyaccent-700 hover:underline">
+              View Public Key Distribution API
+            </a>
           </p>
         </div>
         <DataTable columns={keyColumns} rows={overview?.keys || []} keyField="key_id" emptyTitle="No keys initialized" />
@@ -179,8 +183,8 @@ export default function SecurityDashboardPage() {
           <button disabled={demoBusy} onClick={() => runDemo('/security/demo/rsa-oaep', 'RSA-OAEP-2048 Encrypt/Decrypt', { message: 'CampusCall-DEK-Demo' })} className="btn-primary text-xs">
             RSA-OAEP-2048 Demo
           </button>
-          <button disabled={demoBusy} onClick={() => runDemo('/security/demo/ecc-suite', 'ECC NIST P-256 (ECDH + ECIES + ECDSA)', { message: 'BRACU ECDH/ECDSA Test' })} className="btn-accent text-xs">
-            ECC P-256 Suite Demo
+          <button disabled={demoBusy} onClick={() => runDemo('/security/demo/ecc-suite', 'ECC NIST P-256 (ElGamal + ECDH + ECDSA)', { message: 'BRACU ECC ElGamal/ECDH/ECDSA Test' })} className="btn-accent text-xs">
+            ECC ElGamal + ECDH + ECDSA Demo
           </button>
           <button disabled={demoBusy} onClick={() => runDemo('/security/demo/hmac-tamper', 'HMAC-SHA256 Tampering Detection')} className="btn-danger text-xs">
             HMAC Tamper Test
@@ -232,7 +236,7 @@ export default function SecurityDashboardPage() {
           <Database className="h-4 w-4 text-navy-700" /> Raw PostgreSQL Ciphertext Inspection
         </h2>
         <p className="mb-4 text-xs text-slate-500">
-          Proves sensitive fields are NOT stored in plaintext inside PostgreSQL (`users` shows scrubbed placeholders; real values exist only as AES-256-GCM + RSA/ECIES envelopes).
+          Proves sensitive fields are NOT stored in plaintext inside PostgreSQL (`users` shows scrubbed placeholders; real values exist only as pure RSA-OAEP-2048 or ECC ElGamal P-256 ciphertexts).
         </p>
 
         <div className="mb-5 overflow-x-auto rounded-xl border border-slate-200">
@@ -265,7 +269,7 @@ export default function SecurityDashboardPage() {
             <thead className="bg-slate-50 font-bold uppercase text-slate-500">
               <tr>
                 <th className="px-3 py-2">Entity / Field</th>
-                <th className="px-3 py-2">Wrap Algo</th>
+                <th className="px-3 py-2">Algorithm</th>
                 <th className="px-3 py-2">Key Ver</th>
                 <th className="px-3 py-2">Ciphertext (b64 prefix)</th>
                 <th className="px-3 py-2">HMAC-SHA256 (prefix)</th>

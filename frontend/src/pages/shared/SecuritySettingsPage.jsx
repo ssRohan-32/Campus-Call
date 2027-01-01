@@ -211,9 +211,9 @@ export default function SecuritySettingsPage() {
             <ShieldCheck className="h-4 w-4 text-campusgreen-600" /> Identity Encryption
           </div>
           <p className="mt-2 font-bold text-navy-900">
-            {sec.is_encrypted ? 'Hybrid Encrypted' : 'Pending Migration'}
+            {sec.is_encrypted ? 'Asymmetrically Encrypted' : 'Pending Migration'}
           </p>
-          <p className="text-xs text-slate-500">RSA-OAEP-2048 + AES-256-GCM + HMAC-SHA256</p>
+          <p className="text-xs text-slate-500">Pure RSA-OAEP-2048 + HMAC-SHA256</p>
         </div>
 
         <div className="card p-5">

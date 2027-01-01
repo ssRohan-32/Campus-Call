@@ -128,7 +128,7 @@ export default function RegisterPage() {
                 {enrollData.secret_manual_entry}
               </code>
               <p className="mt-2 text-xs text-slate-500">
-                This secret is encrypted in PostgreSQL with RSA-OAEP-2048 + AES-256-GCM.
+                This secret is encrypted in PostgreSQL with pure from-scratch RSA-OAEP-2048.
               </p>
             </div>
           </div>
@@ -202,7 +202,7 @@ export default function RegisterPage() {
       <div className="card p-7 sm:p-10">
         <div className="mb-6">
           <div className="inline-flex items-center gap-2 rounded-full bg-skyaccent-50 px-3 py-1 text-xs font-semibold text-skyaccent-700">
-            <ShieldCheck className="h-3.5 w-3.5" /> Hybrid-Encrypted Registration · BRAC University
+            <ShieldCheck className="h-3.5 w-3.5" /> RSA-OAEP-2048 Encrypted Registration · BRAC University
           </div>
           <h1 className="mt-3 text-2xl font-extrabold text-navy-900 sm:text-3xl">
             Create your student account
@@ -235,7 +235,7 @@ export default function RegisterPage() {
             <div>
               <label className="label-text">BRAC University Email</label>
               <input type="email" required className="input-field" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="name@g.bracu.ac.bd" />
-              <p className="mt-1 text-[11px] text-slate-400">Encrypted via RSA-OAEP-2048 + AES-256-GCM; HMAC blind-indexed for login</p>
+              <p className="mt-1 text-[11px] text-slate-400">Encrypted via pure RSA-OAEP-2048; HMAC-SHA256 blind-indexed for login</p>
             </div>
             <div>
               <label className="label-text">BRACU Student ID</label>

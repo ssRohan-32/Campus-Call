@@ -12,8 +12,10 @@ load_dotenv(BASE_DIR / ".env", override=True)
 class Config:
     SECRET_KEY = os.getenv("SECRET_KEY", "dev-insecure-fallback-secret-key")
 
-    # External Cryptographic Keys (stored outside PostgreSQL via environment variables)
-    CRYPTO_KEK_HEX = os.getenv("CRYPTO_KEK_HEX", "")
+    # External Cryptographic Keys (stored strictly outside PostgreSQL via .env)
+    # Asymmetric RSA-2048 KEK keypair protects private keys stored in PostgreSQL (zero symmetric encryption!)
+    CRYPTO_KEK_RSA_PUB_B64 = os.getenv("CRYPTO_KEK_RSA_PUB_B64", "")
+    CRYPTO_KEK_RSA_PRIV_B64 = os.getenv("CRYPTO_KEK_RSA_PRIV_B64", "")
     CRYPTO_HMAC_KEY_HEX = os.getenv("CRYPTO_HMAC_KEY_HEX", "")
     CRYPTO_BLIND_INDEX_KEY_HEX = os.getenv("CRYPTO_BLIND_INDEX_KEY_HEX", "")
 
