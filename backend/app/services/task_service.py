@@ -28,6 +28,7 @@ from .notification_service import (
     get_int_setting,
     log_activity,
     notify_roles,
+    record_moderation_action,
 )
 
 VALID_STATUSES = {
@@ -82,11 +83,7 @@ def hydrate_task_rows(rows: list[dict], actor_user_id: int | None = None, ip_add
 
     task_enc = load_encrypted_fields_batch("tasks", task_ids, actor_user_id=actor_user_id, ip_address=ip_address)
     user_enc = load_encrypted_fields_batch("users", list(user_ids), actor_user_id=actor_user_id, ip_address=ip_address)
-    sp_enc = (
-        load_encrypted_fields_batch("student_profiles", list(user_ids), actor_user_id=actor_user_id, ip_address=ip_address)
-        if include_private_ids
-        else {}
-    )
+    sp_enc = load_encrypted_fields_batch("student_profiles", list(user_ids), actor_user_id=actor_user_id, ip_address=ip_address)
 
     out = []
     for r in rows:
@@ -98,12 +95,16 @@ def hydrate_task_rows(rows: list[dict], actor_user_id: int | None = None, ip_add
             item["location_details"] = tf.get("location_details", "[Encrypted]")
             item["rejection_reason"] = tf.get("rejection_reason")
             item["flag_reason"] = tf.get("flag_reason")
+            if "attachment_name" in tf:
+                item["attachment_name"] = tf.get("attachment_name")
 
         cu = user_enc.get(str(item.get("creator_id")), {})
         if cu.get("full_name"):
             item["creator_name"] = cu["full_name"]
+        cs = sp_enc.get(str(item.get("creator_id")), {})
+        if cs.get("department"):
+            item["creator_department"] = cs["department"]
         if include_private_ids:
-            cs = sp_enc.get(str(item.get("creator_id")), {})
             if cs.get("student_id_number"):
                 item["creator_student_id"] = cs["student_id_number"]
         else:
@@ -113,8 +114,10 @@ def hydrate_task_rows(rows: list[dict], actor_user_id: int | None = None, ip_add
             au = user_enc.get(str(item["assignee_id"]), {})
             if au.get("full_name"):
                 item["assignee_name"] = au["full_name"]
+            as_ = sp_enc.get(str(item["assignee_id"]), {})
+            if as_.get("department"):
+                item["assignee_department"] = as_["department"]
             if include_private_ids:
-                as_ = sp_enc.get(str(item["assignee_id"]), {})
                 if as_.get("student_id_number"):
                     item["assignee_student_id"] = as_["student_id_number"]
             else:
@@ -378,7 +381,7 @@ def get_task_detail(task_id: int, viewer: dict | None = None):
                     "id": s["id"],
                     "submission_notes": sf.get("submission_notes", s["submission_notes"]),
                     "evidence_url": s["evidence_url"],
-                    "evidence_name": s["evidence_name"],
+                    "evidence_name": sf.get("evidence_name", s["evidence_name"]),
                     "evidence_mime": s["evidence_mime"],
                     "external_link": sf.get("external_link", s["external_link"]),
                     "status": s["status"],
@@ -406,11 +409,16 @@ def get_task_detail(task_id: int, viewer: dict | None = None):
             (task_id,),
         )
         m_enc = load_encrypted_fields_batch("users", [m["moderator_id"] for m in mod_logs], actor_user_id=viewer_id)
+        ma_enc = load_encrypted_fields_batch(
+            "moderation_actions",
+            [m["id"] for m in mod_logs if m.get("is_encrypted")],
+            actor_user_id=viewer_id,
+        )
         data["moderation_history"] = [
             {
                 "id": m["id"],
                 "action_type": m["action_type"],
-                "reason": m["reason"],
+                "reason": ma_enc.get(str(m["id"]), {}).get("reason", m["reason"]) if m.get("is_encrypted") else m["reason"],
                 "moderator_name": m_enc.get(str(m["moderator_id"]), {}).get("full_name", m["moderator_name"]),
                 "created_at": m["created_at"].isoformat(),
             }
@@ -476,13 +484,13 @@ def create_task(user: dict, data: dict, attachment: dict | None = None, ip_addre
                 location_type, location_details, status, academic_integrity_declared,
                 attachment_url, attachment_name, attachment_mime, is_encrypted
             )
-            VALUES (%s, %s, '[ENCRYPTED]', '[ENCRYPTED]', %s, %s, %s, '[ENCRYPTED]', 'pending_approval', %s, %s, %s, %s, TRUE)
+            VALUES (%s, %s, '[ENCRYPTED]', '[ENCRYPTED]', %s, %s, %s, '[ENCRYPTED]', 'pending_approval', %s, %s, CASE WHEN %s THEN '[ENCRYPTED]' ELSE NULL END, %s, TRUE)
             RETURNING id
             """,
             (
                 user["id"], category_id, reward_points, deadline,
                 location_type, academic_integrity,
-                attachment_url, attachment_name, attachment_mime,
+                attachment_url, bool(attachment_name), attachment_mime,
             ),
             conn=conn,
         )
@@ -494,7 +502,12 @@ def create_task(user: dict, data: dict, attachment: dict | None = None, ip_addre
         store_encrypted_fields(
             "tasks",
             task_id,
-            {"title": title, "description": description, "location_details": location_details},
+            {
+                "title": title,
+                "description": description,
+                "location_details": location_details,
+                "attachment_name": attachment_name,
+            },
             metadata={"creator_id": user["id"], "category_id": category_id},
             conn=conn,
         )
@@ -585,7 +598,7 @@ def update_task(user: dict, task_id: int, data: dict, attachment: dict | None = 
             clear_rejection = True
 
         att_url = attachment["url"] if attachment else task["attachment_url"]
-        att_name = attachment["name"] if attachment else task["attachment_name"]
+        att_name = attachment["name"] if attachment else cur_enc.get("attachment_name", task["attachment_name"])
         att_mime = attachment["mime"] if attachment else task["attachment_mime"]
 
         execute(
@@ -594,20 +607,25 @@ def update_task(user: dict, task_id: int, data: dict, attachment: dict | None = 
             SET category_id = %s, reward_points = %s, deadline = %s,
                 location_type = %s, academic_integrity_declared = %s,
                 status = %s, rejection_reason = CASE WHEN %s THEN NULL ELSE rejection_reason END,
-                attachment_url = %s, attachment_name = %s, attachment_mime = %s,
-                is_encrypted = TRUE
+                attachment_url = %s, attachment_name = CASE WHEN %s THEN '[ENCRYPTED]' ELSE NULL END,
+                attachment_mime = %s, is_encrypted = TRUE
             WHERE id = %s
             """,
             (
                 category_id, reward_points, deadline, location_type, academic_integrity,
-                new_status, clear_rejection, att_url, att_name, att_mime, task_id,
+                new_status, clear_rejection, att_url, bool(att_name), att_mime, task_id,
             ),
             conn=conn,
         )
         if attachment and attachment.get("file_id"):
             execute("UPDATE encrypted_files SET entity_id = %s WHERE file_id = %s", (task_id, attachment["file_id"]), conn=conn)
 
-        fields_to_store = {"title": title, "description": description, "location_details": location_details}
+        fields_to_store = {
+            "title": title,
+            "description": description,
+            "location_details": location_details,
+            "attachment_name": att_name,
+        }
         if clear_rejection:
             fields_to_store["rejection_reason"] = None
         store_encrypted_fields("tasks", task_id, fields_to_store, metadata={"category_id": category_id}, conn=conn)
@@ -660,13 +678,10 @@ def cancel_task(user: dict, task_id: int, reason: str = "", ip_address: str | No
                 conn=conn,
             )
         if is_staff and task["creator_id"] != user["id"]:
-            execute(
-                """
-                INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason)
-                VALUES (%s, 'task', %s, %s, 'remove_task', %s)
-                """,
-                (user["id"], task_id, task_id, reason or "Task removed by staff."),
-                conn=conn,
+            record_moderation_action(
+                user["id"], "task", task_id, "remove_task",
+                reason or "Task removed by staff.",
+                task_id=task_id, conn=conn,
             )
             create_notification(
                 task["creator_id"],
@@ -679,7 +694,7 @@ def cancel_task(user: dict, task_id: int, reason: str = "", ip_address: str | No
         log_activity(
             user["id"], user["role"], "task_cancelled", "task", task_id,
             f"User #{user['id']} cancelled task #{task_id}.",
-            {"reason": reason}, ip_address=ip_address, conn=conn,
+            {"has_reason": bool(reason)}, ip_address=ip_address, conn=conn,
         )
     return get_task_detail(task_id, viewer=user)
 
@@ -813,19 +828,20 @@ def submit_completion(
 
         ensure_transition("in_progress", "pending_verification")
 
+        evidence_name = evidence_file["name"] if evidence_file else None
         sub = execute_returning(
             """
             INSERT INTO task_submissions (
                 task_id, assignment_id, student_id, submission_notes,
                 evidence_url, evidence_name, evidence_mime, external_link, status, is_encrypted
             )
-            VALUES (%s, %s, %s, '[ENCRYPTED]', %s, %s, %s, NULL, 'pending', TRUE)
+            VALUES (%s, %s, %s, '[ENCRYPTED]', %s, CASE WHEN %s THEN '[ENCRYPTED]' ELSE NULL END, %s, NULL, 'pending', TRUE)
             RETURNING id
             """,
             (
                 task_id, assignment["id"], user["id"],
                 evidence_file["url"] if evidence_file else None,
-                evidence_file["name"] if evidence_file else None,
+                bool(evidence_name),
                 evidence_file["mime"] if evidence_file else None,
             ),
             conn=conn,
@@ -835,6 +851,8 @@ def submit_completion(
             execute("UPDATE encrypted_files SET entity_id = %s WHERE file_id = %s", (task_id, evidence_file["file_id"]), conn=conn)
 
         sub_fields = {"submission_notes": submission_notes}
+        if evidence_name:
+            sub_fields["evidence_name"] = evidence_name
         if external_link:
             sub_fields["external_link"] = external_link
         store_encrypted_fields(
@@ -895,11 +913,18 @@ def report_task(user: dict, task_id: int, data: dict, ip_address: str | None = N
 
             rep = execute_returning(
                 """
-                INSERT INTO task_reports (task_id, reporter_id, reason_category, description, status)
-                VALUES (%s, %s, %s, %s, 'open')
-                RETURNING id, task_id, reason_category, description, status, created_at
+                INSERT INTO task_reports (task_id, reporter_id, reason_category, description, status, is_encrypted)
+                VALUES (%s, %s, %s, '[ENCRYPTED]', 'open', TRUE)
+                RETURNING id, task_id, reason_category, status, created_at
                 """,
-                (task_id, user["id"], reason_category, description),
+                (task_id, user["id"], reason_category),
+                conn=conn,
+            )
+            store_encrypted_fields(
+                "task_reports",
+                rep["id"],
+                {"description": description},
+                metadata={"task_id": task_id, "reason_category": reason_category},
                 conn=conn,
             )
             notify_roles(
@@ -922,7 +947,7 @@ def report_task(user: dict, task_id: int, data: dict, ip_address: str | None = N
         "id": rep["id"],
         "task_id": rep["task_id"],
         "reason_category": rep["reason_category"],
-        "description": rep["description"],
+        "description": description,
         "status": rep["status"],
         "created_at": rep["created_at"].isoformat(),
     }

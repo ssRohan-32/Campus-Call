@@ -125,6 +125,39 @@ def decrypt_activity_logs(rows: list[dict], actor_user_id: int | None = None, ip
     return out
 
 
+def record_moderation_action(
+    moderator_id: int,
+    target_type: str,
+    target_id: int,
+    action_type: str,
+    reason: str,
+    task_id: int | None = None,
+    metadata: dict | None = None,
+    conn=None,
+):
+    """Insert a moderation_actions row with ECC ElGamal-encrypted reason."""
+    row = execute_returning(
+        """
+        INSERT INTO moderation_actions (
+            moderator_id, target_type, target_id, task_id,
+            action_type, reason, metadata, is_encrypted
+        )
+        VALUES (%s, %s, %s, %s, %s, '[ENCRYPTED]', %s, TRUE)
+        RETURNING id
+        """,
+        (moderator_id, target_type, target_id, task_id, action_type, Jsonb(metadata or {})),
+        conn=conn,
+    )
+    store_encrypted_fields(
+        "moderation_actions",
+        row["id"],
+        {"reason": reason or ""},
+        metadata={"action_type": action_type, "target_type": target_type, "target_id": target_id},
+        conn=conn,
+    )
+    return row
+
+
 def get_setting(key: str, default=None, conn=None):
     row = fetch_one(
         "SELECT setting_value, value_type FROM platform_settings WHERE setting_key = %s",

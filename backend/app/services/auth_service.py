@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -41,6 +42,7 @@ from ..security.services.audit_service import record_security_event
 from ..security.services.integrity_service import compute_role_hmac
 from ..security.services.secure_storage import (
     compute_blind_index,
+    load_encrypted_fields,
     store_encrypted_fields,
 )
 from ..validators import (
@@ -205,18 +207,25 @@ def register_student(data: dict, ip_address: str | None = None, user_agent: str 
         execute(
             """
             INSERT INTO student_profiles (
-                user_id, student_id_number, department, program, semester, bio,
+                user_id, student_id_number, department, program, semester, bio, skills,
                 points_balance, lifetime_points_earned, academic_integrity_agreed, is_encrypted
             )
-            VALUES (%s, %s, %s, %s, %s, '', %s, %s, TRUE, TRUE)
+            VALUES (%s, %s, '[ENCRYPTED]', '[ENCRYPTED]', '[ENCRYPTED]', '', '{}'::text[], %s, %s, TRUE, TRUE)
             """,
-            (user_id, f"ENC-{user_id}", department, program, semester, welcome_bonus, welcome_bonus),
+            (user_id, f"ENC-{user_id}", welcome_bonus, welcome_bonus),
             conn=conn,
         )
         store_encrypted_fields(
             "student_profiles",
             user_id,
-            {"student_id_number": student_id_number, "bio": ""},
+            {
+                "student_id_number": student_id_number,
+                "department": department,
+                "program": program,
+                "semester": semester,
+                "bio": "",
+                "skills": json.dumps([], separators=(",", ":")),
+            },
             metadata={"user_id": user_id},
             conn=conn,
         )
@@ -251,7 +260,7 @@ def register_student(data: dict, ip_address: str | None = None, user_agent: str 
             "user",
             user_id,
             f"New student account #{user_id} registered ({department}).",
-            {"department": department, "welcome_bonus": welcome_bonus},
+            {"welcome_bonus": welcome_bonus},
             ip_address=ip_address,
             conn=conn,
         )
@@ -266,9 +275,27 @@ def register_student(data: dict, ip_address: str | None = None, user_agent: str 
             conn=conn,
         )
 
-    user = load_user_by_id(user_id)
-    session_bundle = create_session(user, ip_address=ip_address, user_agent=user_agent)
-    return {"user": serialize_user(user), "session": session_bundle, "requires_2fa": False}
+        # Mandatory 2FA enrollment challenge — DO NOT create session or set cookies before OTP passes!
+        totp_bundle = _prepare_pending_totp(user_id, email, conn=conn)
+        challenge_id = _create_auth_challenge(
+            user_id, "enroll_2fa", ttl_seconds=max(600, Config.LOGIN_CHALLENGE_TTL_SECONDS), conn=conn
+        )
+        record_security_event(
+            event_type="totp_enrollment_challenge_issued",
+            outcome="success",
+            user_id=user_id,
+            severity="info",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            conn=conn,
+        )
+
+    return {
+        "requires_2fa_enrollment": True,
+        "challenge_id": challenge_id,
+        "expires_in": max(600, Config.LOGIN_CHALLENGE_TTL_SECONDS),
+        **totp_bundle,
+    }
 
 
 def login_step_one(data: dict, ip_address: str | None = None, user_agent: str | None = None):
@@ -319,17 +346,9 @@ def login_step_one(data: dict, ip_address: str | None = None, user_agent: str | 
     # Verify user role HMAC BEFORE proceeding!
     assert_role_integrity(sec_row, ip_address=ip_address)
 
-    # If 2FA is enabled, DO NOT issue any session token or cookie yet! Issue a short-lived challenge.
+    # If 2FA is enabled, DO NOT issue any session token or cookie yet! Issue a login_2fa challenge.
     if sec_row["totp_enabled"]:
-        challenge_id = f"chl_{secrets.token_hex(16)}"
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=Config.LOGIN_CHALLENGE_TTL_SECONDS)
-        execute(
-            """
-            INSERT INTO auth_challenges (challenge_id, user_id, purpose, expires_at)
-            VALUES (%s, %s, 'login_2fa', %s)
-            """,
-            (challenge_id, sec_row["id"], expires_at),
-        )
+        challenge_id = _create_auth_challenge(sec_row["id"], "login_2fa", ttl_seconds=Config.LOGIN_CHALLENGE_TTL_SECONDS)
         record_security_event(
             event_type="login_2fa_challenge_issued",
             outcome="success",
@@ -340,38 +359,35 @@ def login_step_one(data: dict, ip_address: str | None = None, user_agent: str | 
         )
         return {
             "requires_2fa": True,
+            "requires_2fa_enrollment": False,
             "challenge_id": challenge_id,
             "expires_in": Config.LOGIN_CHALLENGE_TTL_SECONDS,
             "message": "Enter the 6-digit code from your authenticator app or a recovery code.",
         }
 
-    with get_conn() as conn:
-        execute("UPDATE users SET last_login_at = NOW() WHERE id = %s", (sec_row["id"],), conn=conn)
-        log_activity(
-            sec_row["id"],
-            sec_row["role"],
-            "user_login",
-            "user",
-            sec_row["id"],
-            f"User #{sec_row['id']} ({sec_row['role']}) logged in.",
-            {"role": sec_row["role"], "2fa": False},
-            ip_address=ip_address,
-            conn=conn,
-        )
-        record_security_event(
-            event_type="login_success",
-            outcome="success",
-            user_id=sec_row["id"],
-            severity="info",
-            ip_address=ip_address,
-            user_agent=user_agent,
-            metadata={"role": sec_row["role"], "2fa": False},
-            conn=conn,
-        )
-
-    user = load_user_by_id(sec_row["id"])
-    session_bundle = create_session(user, ip_address=ip_address, user_agent=user_agent)
-    return {"requires_2fa": False, "user": serialize_user(user), "session": session_bundle}
+    # Mandatory 2FA: even unenrolled accounts (all roles) CANNOT get a session without verifying OTP first!
+    enc_u = load_encrypted_fields("users", sec_row["id"], actor_user_id=sec_row["id"], ip_address=ip_address)
+    email_label = enc_u.get("email") or identifier
+    totp_bundle = _prepare_pending_totp(sec_row["id"], email_label)
+    enroll_ttl = max(600, Config.LOGIN_CHALLENGE_TTL_SECONDS)
+    challenge_id = _create_auth_challenge(sec_row["id"], "enroll_2fa", ttl_seconds=enroll_ttl)
+    record_security_event(
+        event_type="totp_enrollment_challenge_issued",
+        outcome="success",
+        user_id=sec_row["id"],
+        severity="info",
+        ip_address=ip_address,
+        user_agent=user_agent,
+        metadata={"role": sec_row["role"], "source": "login"},
+    )
+    return {
+        "requires_2fa": False,
+        "requires_2fa_enrollment": True,
+        "challenge_id": challenge_id,
+        "expires_in": enroll_ttl,
+        **totp_bundle,
+        "message": "Two-factor authentication is mandatory. Scan the QR code and verify your first 6-digit OTP to finish signing in.",
+    }
 
 
 def login_step_two_verify(data: dict, ip_address: str | None = None, user_agent: str | None = None):
@@ -498,25 +514,169 @@ def login_step_two_verify(data: dict, ip_address: str | None = None, user_agent:
     return {"user": serialize_user(user), "session": session_bundle, "method": used_method}
 
 
-def start_totp_enrollment(user: dict, ip_address: str | None = None):
+def _create_auth_challenge(user_id: int, purpose: str, ttl_seconds: int = 300, conn=None) -> str:
+    challenge_id = f"chl_{secrets.token_hex(16)}"
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+    execute(
+        """
+        INSERT INTO auth_challenges (challenge_id, user_id, purpose, expires_at)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (challenge_id, user_id, purpose, expires_at),
+        conn=conn,
+    )
+    return challenge_id
+
+
+def _prepare_pending_totp(user_id: int, email_label: str, conn=None) -> dict:
     secret_b32 = generate_totp_secret()
-    enc_env = encrypt_totp_secret(user["id"], "totp_pending_secret_enc", secret_b32)
+    enc_env = encrypt_totp_secret(user_id, "totp_pending_secret_enc", secret_b32, conn=conn)
     execute(
         "UPDATE user_security SET totp_pending_secret_enc = %s WHERE user_id = %s",
-        (Jsonb(enc_env), user["id"]),
+        (Jsonb(enc_env), user_id),
+        conn=conn,
     )
-    otpauth_uri = build_otpauth_uri(secret_b32, user["email"])
+    otpauth_uri = build_otpauth_uri(secret_b32, email_label)
     qr_svg_uri = generate_qr_svg_data_uri(otpauth_uri)
+    return {
+        "secret_manual_entry": secret_b32,
+        "otpauth_uri": otpauth_uri,
+        "qr_code_data_uri": qr_svg_uri,
+    }
+
+
+def start_totp_enrollment(user: dict, current_password: str | None = None, ip_address: str | None = None):
+    # Re-binding an already-enabled authenticator requires password reauthentication.
+    if user.get("totp_enabled"):
+        if not current_password or not _verify_user_password(user["id"], current_password):
+            record_security_event(
+                event_type="totp_rebind_failed",
+                outcome="failure",
+                user_id=user["id"],
+                severity="warning",
+                ip_address=ip_address,
+            )
+            raise ValidationError("Incorrect password. Reauthentication is required to re-bind 2FA.")
+    bundle = _prepare_pending_totp(user["id"], user["email"])
     record_security_event(
         event_type="totp_enrollment_started",
         outcome="success",
         user_id=user["id"],
         ip_address=ip_address,
     )
+    return bundle
+
+
+def confirm_totp_enrollment_challenge(
+    challenge_id: str,
+    otp_code: str,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+):
+    """Pre-auth mandatory 2FA enrollment completion; issues session ONLY after valid OTP."""
+    with get_conn() as conn:
+        chl = fetch_one(
+            "SELECT * FROM auth_challenges WHERE challenge_id = %s FOR UPDATE",
+            (challenge_id,),
+            conn=conn,
+        )
+        if not chl or chl["is_consumed"] or chl["purpose"] != "enroll_2fa":
+            raise UnauthorizedError("Invalid or expired 2FA enrollment challenge.")
+        if chl["expires_at"] <= datetime.now(timezone.utc):
+            raise UnauthorizedError("2FA enrollment challenge expired. Please sign in again to restart setup.")
+        if int(chl["attempts"]) >= int(chl["max_attempts"]):
+            raise ForbiddenError("Too many failed OTP attempts. Please sign in again to restart setup.")
+
+        sec = fetch_one(
+            """
+            SELECT us.*, r.name AS role, u.status
+            FROM user_security us
+            JOIN users u ON u.id = us.user_id
+            JOIN roles r ON r.id = u.role_id
+            WHERE us.user_id = %s
+            FOR UPDATE OF us
+            """,
+            (chl["user_id"],),
+            conn=conn,
+        )
+        if not sec or sec["status"] != "active":
+            raise ForbiddenError("Account unavailable.")
+        if not sec["totp_pending_secret_enc"]:
+            raise ValidationError("No pending 2FA secret found. Please sign in again to restart setup.")
+
+        secret_b32 = decrypt_totp_secret(sec["user_id"], sec["totp_pending_secret_enc"], ip_address=ip_address, conn=conn)
+        ok, step, reason = verify_totp_code(secret_b32, otp_code)
+        if not ok:
+            execute("UPDATE auth_challenges SET attempts = attempts + 1 WHERE id = %s", (chl["id"],), conn=conn)
+            record_security_event(
+                event_type="totp_enrollment_failed",
+                outcome="failure",
+                user_id=sec["user_id"],
+                severity="warning",
+                ip_address=ip_address,
+                user_agent=user_agent,
+                metadata={"reason": reason},
+            )
+            conn.commit()
+            raise UnauthorizedError("Invalid 6-digit verification code. Check your authenticator clock and retry.")
+
+        active_env = encrypt_totp_secret(sec["user_id"], "totp_secret_enc", secret_b32, conn=conn)
+        plain_codes, hashed_codes = generate_recovery_codes()
+        execute("UPDATE auth_challenges SET is_consumed = TRUE WHERE id = %s", (chl["id"],), conn=conn)
+        execute(
+            """
+            UPDATE user_security
+            SET totp_enabled = TRUE,
+                totp_secret_enc = %s,
+                totp_pending_secret_enc = NULL,
+                totp_last_timestep = %s,
+                totp_failed_attempts = 0,
+                totp_locked_until = NULL,
+                recovery_codes_hashes = %s,
+                recovery_codes_remaining = %s
+            WHERE user_id = %s
+            """,
+            (Jsonb(active_env), step, Jsonb(hashed_codes), len(hashed_codes), sec["user_id"]),
+            conn=conn,
+        )
+        execute("UPDATE users SET last_login_at = NOW() WHERE id = %s", (sec["user_id"],), conn=conn)
+        log_activity(
+            sec["user_id"],
+            sec["role"],
+            "user_login",
+            "user",
+            sec["user_id"],
+            f"User #{sec['user_id']} ({sec['role']}) completed mandatory 2FA enrollment and logged in.",
+            {"role": sec["role"], "2fa": True},
+            ip_address=ip_address,
+            conn=conn,
+        )
+        record_security_event(
+            event_type="totp_enabled",
+            outcome="success",
+            user_id=sec["user_id"],
+            ip_address=ip_address,
+            user_agent=user_agent,
+            conn=conn,
+        )
+        record_security_event(
+            event_type="login_success",
+            outcome="success",
+            user_id=sec["user_id"],
+            severity="info",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata={"role": sec["role"], "2fa": True, "method": "totp_enrollment"},
+            conn=conn,
+        )
+
+    user = load_user_by_id(sec["user_id"])
+    session_bundle = create_session(user, ip_address=ip_address, user_agent=user_agent)
     return {
-        "secret_manual_entry": secret_b32,
-        "otpauth_uri": otpauth_uri,
-        "qr_code_data_uri": qr_svg_uri,
+        "user": serialize_user(user),
+        "session": session_bundle,
+        "totp_enabled": True,
+        "recovery_codes": plain_codes,
     }
 
 
@@ -584,36 +744,15 @@ def _verify_user_password(user_id: int, plain_password: str) -> bool:
 
 
 def disable_totp(user: dict, current_password: str, ip_address: str | None = None):
-    if not _verify_user_password(user["id"], current_password):
-        record_security_event(
-            event_type="totp_disable_failed",
-            outcome="failure",
-            user_id=user["id"],
-            severity="warning",
-            ip_address=ip_address,
-        )
-        raise ValidationError("Incorrect password. Reauthentication failed.")
-    execute(
-        """
-        UPDATE user_security
-        SET totp_enabled = FALSE,
-            totp_secret_enc = NULL,
-            totp_pending_secret_enc = NULL,
-            totp_last_timestep = NULL,
-            recovery_codes_hashes = '[]'::jsonb,
-            recovery_codes_remaining = 0
-        WHERE user_id = %s
-        """,
-        (user["id"],),
-    )
     record_security_event(
-        event_type="totp_disabled",
-        outcome="success",
+        event_type="totp_disable_blocked",
+        outcome="blocked",
         user_id=user["id"],
         severity="warning",
         ip_address=ip_address,
+        metadata={"reason": "mandatory_2fa_policy"},
     )
-    return {"totp_enabled": False}
+    raise ForbiddenError("Two-factor authentication is mandatory and cannot be disabled. Use authenticator re-binding to switch devices.")
 
 
 def regenerate_recovery_codes(user: dict, current_password: str, ip_address: str | None = None):
@@ -645,11 +784,12 @@ def update_profile(user: dict, data: dict, ip_address: str | None = None):
         raise ValidationError("Full name must be at least 2 characters.")
     phone = optional_str(data, "phone", 32)
     avatar_url = optional_str(data, "avatar_url", 500)
+    new_avatar = avatar_url if avatar_url is not None else user.get("avatar_url")
 
     with get_conn() as conn:
         execute(
-            "UPDATE users SET avatar_url = COALESCE(%s, avatar_url) WHERE id = %s",
-            (avatar_url, user["id"]),
+            "UPDATE users SET avatar_url = CASE WHEN %s THEN '[ENCRYPTED]' ELSE NULL END WHERE id = %s",
+            (bool(new_avatar), user["id"]),
             conn=conn,
         )
         store_encrypted_fields(
@@ -660,6 +800,7 @@ def update_profile(user: dict, data: dict, ip_address: str | None = None):
                 "username": user.get("username") or user["email"].split("@")[0],
                 "email": user["email"],
                 "phone": phone,
+                "avatar_url": new_avatar,
             },
             metadata={"role": user["role"]},
             conn=conn,
@@ -684,16 +825,24 @@ def update_profile(user: dict, data: dict, ip_address: str | None = None):
             execute(
                 """
                 UPDATE student_profiles
-                SET department = %s, program = %s, semester = %s, skills = %s
+                SET student_id_number = %s, department = '[ENCRYPTED]', program = '[ENCRYPTED]',
+                    semester = '[ENCRYPTED]', bio = '', skills = '{}'::text[], is_encrypted = TRUE
                 WHERE user_id = %s
                 """,
-                (department, program, semester, skills, user["id"]),
+                (f"ENC-{user['id']}", user["id"]),
                 conn=conn,
             )
             store_encrypted_fields(
                 "student_profiles",
                 user["id"],
-                {"student_id_number": user.get("student_id_number") or "", "bio": bio},
+                {
+                    "student_id_number": user.get("student_id_number") or "",
+                    "department": department,
+                    "program": program,
+                    "semester": semester,
+                    "bio": bio,
+                    "skills": json.dumps(skills, separators=(",", ":")),
+                },
                 metadata={"user_id": user["id"]},
                 conn=conn,
             )

@@ -41,9 +41,16 @@ export function AuthProvider({ children }) {
     if (data.requires_2fa) {
       return { requires_2fa: true, challenge_id: data.challenge_id, message: data.message };
     }
-    setUser(data.user);
-    refreshUnread();
-    return { requires_2fa: false, user: data.user };
+    if (data.requires_2fa_enrollment) {
+      return {
+        requires_2fa_enrollment: true,
+        challenge_id: data.challenge_id,
+        secret_manual_entry: data.secret_manual_entry,
+        qr_code_data_uri: data.qr_code_data_uri,
+        message: data.message,
+      };
+    }
+    throw new Error('Server refused to issue session without two-factor verification.');
   };
 
   const verify2faLogin = async (challengeId, { otpCode, recoveryCode }) => {
@@ -57,11 +64,19 @@ export function AuthProvider({ children }) {
     return data.user;
   };
 
-  const register = async (payload) => {
-    const data = await api.post('/auth/register', payload);
+  const verify2faEnrollment = async (challengeId, otpCode) => {
+    const data = await api.post('/auth/2fa/verify-enrollment', {
+      challenge_id: challengeId,
+      otp_code: otpCode,
+    });
     setUser(data.user);
     refreshUnread();
-    return data.user;
+    return data;
+  };
+
+  const register = async (payload) => {
+    // Backend returns an enroll_2fa challenge with ZERO session cookies until OTP passes!
+    return api.post('/auth/register', payload);
   };
 
   const logout = async () => {
@@ -92,6 +107,7 @@ export function AuthProvider({ children }) {
         refreshMe,
         login,
         verify2faLogin,
+        verify2faEnrollment,
         register,
         logout,
         logoutAll,

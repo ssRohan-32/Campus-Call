@@ -13,7 +13,7 @@ from ..security.services.secure_storage import (
     store_encrypted_fields,
 )
 from ..validators import optional_str, require_enum, require_str
-from .notification_service import create_notification, log_activity
+from .notification_service import create_notification, log_activity, record_moderation_action
 from .task_service import TASK_BASE_SELECT, ensure_transition, hydrate_task_rows, serialize_task
 
 
@@ -64,6 +64,9 @@ def get_moderator_dashboard(actor_user_id: int | None = None):
     task_enc = load_encrypted_fields_batch(
         "tasks", [r["task_id"] for r in recent_actions if r.get("task_id") and r.get("task_is_encrypted")], actor_user_id=actor_user_id
     )
+    ma_enc = load_encrypted_fields_batch(
+        "moderation_actions", [r["id"] for r in recent_actions if r.get("is_encrypted")], actor_user_id=actor_user_id
+    )
 
     return {
         "counts": {k: int(v or 0) for k, v in counts.items()},
@@ -77,7 +80,7 @@ def get_moderator_dashboard(actor_user_id: int | None = None):
                 "target_id": r["target_id"],
                 "task_id": r["task_id"],
                 "task_title": task_enc.get(str(r["task_id"]), {}).get("title", r["task_title"]) if r.get("task_id") else None,
-                "reason": r["reason"],
+                "reason": ma_enc.get(str(r["id"]), {}).get("reason", r["reason"]) if r.get("is_encrypted") else r["reason"],
                 "moderator_name": mod_enc.get(str(r["moderator_id"]), {}).get("full_name", r["moderator_name"]),
                 "created_at": r["created_at"].isoformat(),
             }
@@ -103,13 +106,10 @@ def approve_task(moderator: dict, task_id: int, notes: str = "", ip_address: str
             conn=conn,
         )
         store_encrypted_fields("tasks", task_id, {"rejection_reason": None}, conn=conn)
-        execute(
-            """
-            INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason, metadata)
-            VALUES (%s, 'task', %s, %s, 'approve_task', %s, %s)
-            """,
-            (moderator["id"], task_id, task_id, notes or "Approved for publication.", Jsonb({"previous_status": task["status"]})),
-            conn=conn,
+        record_moderation_action(
+            moderator["id"], "task", task_id, "approve_task",
+            notes or "Approved for publication.",
+            task_id=task_id, metadata={"previous_status": task["status"]}, conn=conn,
         )
         create_notification(
             task["creator_id"],
@@ -122,7 +122,7 @@ def approve_task(moderator: dict, task_id: int, notes: str = "", ip_address: str
         log_activity(
             moderator["id"], moderator["role"], "task_approved", "task", task_id,
             f"Moderator #{moderator['id']} approved task #{task_id}.",
-            {"notes": notes}, ip_address=ip_address, conn=conn,
+            {"previous_status": task["status"]}, ip_address=ip_address, conn=conn,
         )
 
     row = fetch_one(f"{TASK_BASE_SELECT} WHERE t.id = %s", (task_id,))
@@ -139,13 +139,10 @@ def reject_task(moderator: dict, task_id: int, data: dict, ip_address: str | Non
 
         execute("UPDATE tasks SET status = 'rejected', rejection_reason = '[ENCRYPTED]' WHERE id = %s", (task_id,), conn=conn)
         store_encrypted_fields("tasks", task_id, {"rejection_reason": reason}, conn=conn)
-        execute(
-            """
-            INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason, metadata)
-            VALUES (%s, 'task', %s, %s, 'reject_task', %s, %s)
-            """,
-            (moderator["id"], task_id, task_id, reason, Jsonb({"previous_status": task["status"]})),
-            conn=conn,
+        record_moderation_action(
+            moderator["id"], "task", task_id, "reject_task",
+            reason,
+            task_id=task_id, metadata={"previous_status": task["status"]}, conn=conn,
         )
         create_notification(
             task["creator_id"],
@@ -158,7 +155,7 @@ def reject_task(moderator: dict, task_id: int, data: dict, ip_address: str | Non
         log_activity(
             moderator["id"], moderator["role"], "task_rejected", "task", task_id,
             f"Moderator #{moderator['id']} rejected task #{task_id}.",
-            {"reason": reason}, ip_address=ip_address, conn=conn,
+            {"previous_status": task["status"]}, ip_address=ip_address, conn=conn,
         )
 
     row = fetch_one(f"{TASK_BASE_SELECT} WHERE t.id = %s", (task_id,))
@@ -236,11 +233,11 @@ def list_submissions(status_filter: str | None, search: str, page: int, page_siz
                 "full_name": stu_u.get("full_name", r["student_name"]),
                 "email": stu_u.get("email", r["student_email"]),
                 "student_id_number": stu_sp.get("student_id_number", r["student_id_number"]),
-                "department": r["student_department"],
+                "department": stu_sp.get("department", r["student_department"]),
             },
             "submission_notes": sf.get("submission_notes", r["submission_notes"]),
             "evidence_url": r["evidence_url"],
-            "evidence_name": r["evidence_name"],
+            "evidence_name": sf.get("evidence_name", r["evidence_name"]),
             "evidence_mime": r["evidence_mime"],
             "external_link": sf.get("external_link", r["external_link"]),
             "status": r["status"],
@@ -333,12 +330,11 @@ def verify_submission(moderator: dict, submission_id: int, notes: str = "", ip_a
                 (sub["student_id"], points_awarded, new_balance, task["id"], f"Completed task #{task['id']}", ref_code, moderator["id"]),
                 conn=conn,
             )
-            execute(
-                """
-                INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason, metadata)
-                VALUES (%s, 'submission', %s, %s, 'verify_completion', %s, %s)
-                """,
-                (moderator["id"], submission_id, task["id"], review_note, Jsonb({"points_awarded": points_awarded, "student_id": sub["student_id"], "reference_code": ref_code})),
+            record_moderation_action(
+                moderator["id"], "submission", submission_id, "verify_completion",
+                review_note,
+                task_id=task["id"],
+                metadata={"points_awarded": points_awarded, "student_id": sub["student_id"], "reference_code": ref_code},
                 conn=conn,
             )
             create_notification(
@@ -400,13 +396,9 @@ def reject_submission(moderator: dict, submission_id: int, data: dict, ip_addres
         store_encrypted_fields("task_submissions", submission_id, {"review_notes": notes}, conn=conn)
         execute("UPDATE task_assignments SET status = 'active' WHERE id = %s", (sub["assignment_id"],), conn=conn)
         execute("UPDATE tasks SET status = 'in_progress' WHERE id = %s", (task["id"],), conn=conn)
-        execute(
-            """
-            INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason)
-            VALUES (%s, 'submission', %s, %s, 'reject_completion', %s)
-            """,
-            (moderator["id"], submission_id, task["id"], notes),
-            conn=conn,
+        record_moderation_action(
+            moderator["id"], "submission", submission_id, "reject_completion",
+            notes, task_id=task["id"], conn=conn,
         )
         create_notification(
             sub["student_id"],
@@ -419,7 +411,7 @@ def reject_submission(moderator: dict, submission_id: int, data: dict, ip_addres
         log_activity(
             moderator["id"], moderator["role"], "completion_rejected", "submission", submission_id,
             f"Moderator #{moderator['id']} returned submission #{submission_id} for revision.",
-            {"reason": notes}, ip_address=ip_address, conn=conn,
+            {"task_id": task["id"]}, ip_address=ip_address, conn=conn,
         )
 
     return {"submission_id": submission_id, "task_id": task["id"], "status": "rejected", "review_notes": notes}
@@ -439,19 +431,16 @@ def flag_task(moderator: dict, task_id: int, data: dict, ip_address: str | None 
             conn=conn,
         )
         store_encrypted_fields("tasks", task_id, {"flag_reason": reason if is_flagged else None}, conn=conn)
-        execute(
-            """
-            INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason)
-            VALUES (%s, 'task', %s, %s, %s, %s)
-            """,
-            (moderator["id"], task_id, task_id, "flag_task" if is_flagged else "unflag_task", reason),
-            conn=conn,
+        record_moderation_action(
+            moderator["id"], "task", task_id,
+            "flag_task" if is_flagged else "unflag_task",
+            reason, task_id=task_id, conn=conn,
         )
         log_activity(
             moderator["id"], moderator["role"],
             "task_flagged" if is_flagged else "task_unflagged", "task", task_id,
             f"Moderator #{moderator['id']} {'flagged' if is_flagged else 'unflagged'} task #{task_id}.",
-            {"reason": reason}, ip_address=ip_address, conn=conn,
+            {"is_flagged": is_flagged}, ip_address=ip_address, conn=conn,
         )
     row = fetch_one(f"{TASK_BASE_SELECT} WHERE t.id = %s", (task_id,))
     return serialize_task(hydrate_task_rows([row], actor_user_id=moderator["id"], include_private_ids=True)[0])
@@ -489,6 +478,7 @@ def list_reports(status_filter: str | None, search: str, page: int, page_size: i
     )
 
     task_enc = load_encrypted_fields_batch("tasks", [r["task_id"] for r in rows if r.get("task_is_encrypted")], actor_user_id=actor_user_id)
+    rep_enc = load_encrypted_fields_batch("task_reports", [r["id"] for r in rows if r.get("is_encrypted")], actor_user_id=actor_user_id)
     uid_set = set()
     for r in rows:
         uid_set.add(r["task_creator_id"])
@@ -501,6 +491,7 @@ def list_reports(status_filter: str | None, search: str, page: int, page_size: i
     items = []
     for r in rows:
         title = task_enc.get(str(r["task_id"]), {}).get("title", r["task_title"])
+        rf = rep_enc.get(str(r["id"]), {}) if r.get("is_encrypted") else {}
         rep_u = user_enc.get(str(r["reporter_id"]), {})
         item = {
             "id": r["id"],
@@ -513,10 +504,10 @@ def list_reports(status_filter: str | None, search: str, page: int, page_size: i
             "reporter_name": rep_u.get("full_name", r["reporter_name"]),
             "reporter_email": rep_u.get("email", r["reporter_email"]),
             "reason_category": r["reason_category"],
-            "description": r["description"],
+            "description": rf.get("description", r["description"]) if r.get("is_encrypted") else r["description"],
             "status": r["status"],
             "handler_name": user_enc.get(str(r["handled_by"]), {}).get("full_name", r["handler_name"]) if r.get("handled_by") else None,
-            "resolution_notes": r["resolution_notes"],
+            "resolution_notes": rf.get("resolution_notes", r["resolution_notes"]) if r.get("is_encrypted") else r["resolution_notes"],
             "resolved_at": r["resolved_at"].isoformat() if r["resolved_at"] else None,
             "created_at": r["created_at"].isoformat(),
         }
@@ -546,10 +537,20 @@ def resolve_report(moderator: dict, report_id: int, data: dict, ip_address: str 
             raise NotFoundError("Report not found.")
         task = fetch_one("SELECT * FROM tasks WHERE id = %s FOR UPDATE", (report["task_id"],), conn=conn)
 
+        cur_rep_enc = load_encrypted_fields("task_reports", report_id, actor_user_id=moderator["id"], ip_address=ip_address, conn=conn) if report.get("is_encrypted") else {}
+        rep_desc = cur_rep_enc.get("description", report["description"])
+
         resolved_at_sql = "NOW()" if status in {"resolved", "dismissed"} else "NULL"
         execute(
-            f"UPDATE task_reports SET status = %s, handled_by = %s, resolution_notes = %s, resolved_at = {resolved_at_sql} WHERE id = %s",
-            (status, moderator["id"], resolution_notes, report_id),
+            f"UPDATE task_reports SET status = %s, handled_by = %s, description = '[ENCRYPTED]', resolution_notes = '[ENCRYPTED]', is_encrypted = TRUE, resolved_at = {resolved_at_sql} WHERE id = %s",
+            (status, moderator["id"], report_id),
+            conn=conn,
+        )
+        store_encrypted_fields(
+            "task_reports",
+            report_id,
+            {"description": rep_desc, "resolution_notes": resolution_notes},
+            metadata={"task_id": report["task_id"], "reason_category": report["reason_category"]},
             conn=conn,
         )
 
@@ -564,14 +565,14 @@ def resolve_report(moderator: dict, report_id: int, data: dict, ip_address: str 
                 execute("UPDATE task_assignments SET status = 'cancelled', released_at = NOW() WHERE id = %s", (active_assign["id"],), conn=conn)
                 create_notification(active_assign["student_id"], "Assigned Task Removed", f"Task #{task['id']} was removed following a moderation review.", "moderation", f"/student/tasks/{task['id']}", conn=conn)
             create_notification(task["creator_id"], "Task Removed After Review", f"Your task #{task['id']} was removed. Notes: {resolution_notes}", "moderation", f"/student/tasks/{task['id']}", conn=conn)
-            execute("INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason) VALUES (%s, 'task', %s, %s, 'remove_task', %s)", (moderator["id"], task["id"], task["id"], resolution_notes), conn=conn)
+            record_moderation_action(moderator["id"], "task", task["id"], "remove_task", resolution_notes, task_id=task["id"], conn=conn)
         elif task and flag_reported_task:
             execute("UPDATE tasks SET is_flagged = TRUE, flag_reason = '[ENCRYPTED]' WHERE id = %s", (task["id"],), conn=conn)
             store_encrypted_fields("tasks", task["id"], {"flag_reason": resolution_notes}, conn=conn)
 
         action_type = "resolve_report" if status == "resolved" else "dismiss_report"
         if status in {"resolved", "dismissed"}:
-            execute("INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason) VALUES (%s, 'report', %s, %s, %s, %s)", (moderator["id"], report_id, report["task_id"], action_type, resolution_notes), conn=conn)
+            record_moderation_action(moderator["id"], "report", report_id, action_type, resolution_notes, task_id=report["task_id"], conn=conn)
             create_notification(report["reporter_id"], f"Report {status.title()}", f"Your report for task #{report['task_id']} has been {status}. Notes: {resolution_notes}", "report", "/student/notifications", conn=conn)
 
         log_activity(moderator["id"], moderator["role"], f"report_{status}", "report", report_id, f"Moderator #{moderator['id']} marked report #{report_id} as {status}.", {"remove_task": remove_task, "flag_task": flag_reported_task}, ip_address=ip_address, conn=conn)
@@ -603,13 +604,15 @@ def list_moderation_history(action_type: str | None, search: str, page: int, pag
     )
     mod_enc = load_encrypted_fields_batch("users", [r["moderator_id"] for r in rows], actor_user_id=actor_user_id)
     task_enc = load_encrypted_fields_batch("tasks", [r["task_id"] for r in rows if r.get("task_id") and r.get("task_is_encrypted")], actor_user_id=actor_user_id)
+    ma_enc = load_encrypted_fields_batch("moderation_actions", [r["id"] for r in rows if r.get("is_encrypted")], actor_user_id=actor_user_id)
 
     q = (search or "").strip().lower()
     items = []
     for r in rows:
         mname = mod_enc.get(str(r["moderator_id"]), {}).get("full_name", r["moderator_name"])
         ttitle = task_enc.get(str(r["task_id"]), {}).get("title", r["task_title"]) if r.get("task_id") else None
-        if q and not (q in (r["reason"] or "").lower() or q in mname.lower() or q in (ttitle or "").lower()):
+        reason_text = ma_enc.get(str(r["id"]), {}).get("reason", r["reason"]) if r.get("is_encrypted") else r["reason"]
+        if q and not (q in (reason_text or "").lower() or q in mname.lower() or q in (ttitle or "").lower()):
             continue
         items.append(
             {
@@ -621,7 +624,7 @@ def list_moderation_history(action_type: str | None, search: str, page: int, pag
                 "task_id": r["task_id"],
                 "task_title": ttitle,
                 "action_type": r["action_type"],
-                "reason": r["reason"],
+                "reason": reason_text,
                 "metadata": r["metadata"],
                 "created_at": r["created_at"].isoformat(),
             }

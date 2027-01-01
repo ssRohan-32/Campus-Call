@@ -44,6 +44,8 @@ ENTITY_KEY_PURPOSE = {
     "notifications": "ecc_encryption",
     "activity_logs": "ecc_encryption",
     "contact_messages": "ecc_encryption",
+    "moderation_actions": "ecc_encryption",
+    "task_reports": "ecc_encryption",
 }
 
 

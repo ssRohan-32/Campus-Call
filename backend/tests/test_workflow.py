@@ -4,23 +4,60 @@ from __future__ import annotations
 import concurrent.futures
 import secrets
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from psycopg.types.json import Jsonb
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
 from app import create_app  # noqa: E402
-from app.db import execute, fetch_one  # noqa: E402
+from app.db import execute, fetch_all, fetch_one  # noqa: E402
+from app.security.authentication.two_factor import TOTP_PERIOD, compute_totp_code, decrypt_totp_secret  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def app():
     application = create_app()
     application.config.update(TESTING=True)
+    orig_rows = fetch_all(
+        """
+        SELECT user_id, totp_enabled, totp_secret_enc, totp_pending_secret_enc,
+               totp_last_timestep, totp_failed_attempts, totp_locked_until,
+               recovery_codes_hashes, recovery_codes_remaining
+        FROM user_security
+        """
+    )
     yield application
+    for r in orig_rows:
+        execute(
+            """
+            UPDATE user_security
+            SET totp_enabled = %s,
+                totp_secret_enc = %s,
+                totp_pending_secret_enc = %s,
+                totp_last_timestep = %s,
+                totp_failed_attempts = %s,
+                totp_locked_until = %s,
+                recovery_codes_hashes = %s,
+                recovery_codes_remaining = %s
+            WHERE user_id = %s
+            """,
+            (
+                r["totp_enabled"],
+                Jsonb(r["totp_secret_enc"]) if r["totp_secret_enc"] is not None else None,
+                Jsonb(r["totp_pending_secret_enc"]) if r["totp_pending_secret_enc"] is not None else None,
+                r["totp_last_timestep"],
+                r["totp_failed_attempts"],
+                r["totp_locked_until"],
+                Jsonb(r["recovery_codes_hashes"] or []),
+                r["recovery_codes_remaining"],
+                r["user_id"],
+            ),
+        )
 
 
 @pytest.fixture()
@@ -33,11 +70,38 @@ def csrf_headers(c):
     return {"X-CSRF-Token": ck.value} if ck else {}
 
 
+def register_with_2fa(app, payload):
+    c = app.test_client()
+    r = c.post("/api/auth/register", json=payload)
+    assert r.status_code == 201, r.get_json()
+    body = r.get_json()
+    assert body["requires_2fa_enrollment"] is True
+    assert c.get_cookie("cc_access_token") is None
+    otp = compute_totp_code(body["secret_manual_entry"], int(time.time() // TOTP_PERIOD))
+    v = c.post("/api/auth/2fa/verify-enrollment", json={"challenge_id": body["challenge_id"], "otp_code": otp})
+    assert v.status_code == 200, v.get_json()
+    return c, v.get_json()["user"]
+
+
 def login_as(app, email, password):
     c = app.test_client()
     r = c.post("/api/auth/login", json={"email": email, "password": password})
     assert r.status_code == 200, r.get_json()
-    return c, r.get_json()["user"]
+    body = r.get_json()
+    assert c.get_cookie("cc_access_token") is None
+    if body.get("requires_2fa_enrollment"):
+        otp = compute_totp_code(body["secret_manual_entry"], int(time.time() // TOTP_PERIOD))
+        v = c.post("/api/auth/2fa/verify-enrollment", json={"challenge_id": body["challenge_id"], "otp_code": otp})
+        assert v.status_code == 200, v.get_json()
+        return c, v.get_json()["user"]
+    chl_row = fetch_one("SELECT user_id FROM auth_challenges WHERE challenge_id = %s", (body["challenge_id"],))
+    sec_row = fetch_one("SELECT totp_secret_enc FROM user_security WHERE user_id = %s", (chl_row["user_id"],))
+    execute("UPDATE user_security SET totp_last_timestep = NULL WHERE user_id = %s", (chl_row["user_id"],))
+    secret_b32 = decrypt_totp_secret(chl_row["user_id"], sec_row["totp_secret_enc"])
+    otp = compute_totp_code(secret_b32, int(time.time() // TOTP_PERIOD))
+    v = c.post("/api/auth/login/verify-2fa", json={"challenge_id": body["challenge_id"], "otp_code": otp})
+    assert v.status_code == 200, v.get_json()
+    return c, v.get_json()["user"]
 
 
 def test_health_and_public_home(client):
@@ -89,10 +153,9 @@ def test_full_end_to_end_workflow_and_invariants(app):
     sid_h = f"2420{suffix[:4].upper()}"
     sid_r = f"2430{suffix[:4].upper()}"
 
-    c_client = app.test_client()
-    r_c = c_client.post(
-        "/api/auth/register",
-        json={
+    c_client, c_user = register_with_2fa(
+        app,
+        {
             "full_name": "Test Creator",
             "email": creator_email,
             "student_id_number": sid_c,
@@ -101,13 +164,11 @@ def test_full_end_to_end_workflow_and_invariants(app):
             "academic_integrity_agreed": True,
         },
     )
-    assert r_c.status_code == 201, r_c.get_json()
-    c_id = r_c.get_json()["user"]["id"]
+    c_id = c_user["id"]
 
-    h_client = app.test_client()
-    r_h = h_client.post(
-        "/api/auth/register",
-        json={
+    h_client, h_user = register_with_2fa(
+        app,
+        {
             "full_name": "Test Helper",
             "email": helper_email,
             "student_id_number": sid_h,
@@ -116,14 +177,12 @@ def test_full_end_to_end_workflow_and_invariants(app):
             "academic_integrity_agreed": True,
         },
     )
-    assert r_h.status_code == 201, r_h.get_json()
-    h_id = r_h.get_json()["user"]["id"]
-    initial_helper_pts = r_h.get_json()["user"]["profile"]["points_balance"]
+    h_id = h_user["id"]
+    initial_helper_pts = h_user["profile"]["points_balance"]
 
-    r_client = app.test_client()
-    r_r = r_client.post(
-        "/api/auth/register",
-        json={
+    r_client, r_user = register_with_2fa(
+        app,
+        {
             "full_name": "Test Rival",
             "email": rival_email,
             "student_id_number": sid_r,
@@ -132,8 +191,7 @@ def test_full_end_to_end_workflow_and_invariants(app):
             "academic_integrity_agreed": True,
         },
     )
-    assert r_r.status_code == 201
-    r_id = r_r.get_json()["user"]["id"]
+    r_id = r_user["id"]
 
     # Non-BRAC email rejected
     bad_reg = app.test_client().post(
@@ -224,7 +282,7 @@ def test_full_end_to_end_workflow_and_invariants(app):
 
     winner_id = fetch_one("SELECT student_id FROM task_assignments WHERE task_id = %s AND status = 'active'", (task_id,))["student_id"]
     winner_client = h_client if winner_id == h_id else r_client
-    winner_initial = initial_helper_pts if winner_id == h_id else r_r.get_json()["user"]["profile"]["points_balance"]
+    winner_initial = initial_helper_pts if winner_id == h_id else r_user["profile"]["points_balance"]
 
     sub_res = winner_client.post(
         f"/api/tasks/{task_id}/submit",

@@ -16,6 +16,7 @@ What this migration performs:
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 import psycopg
@@ -61,7 +62,7 @@ def apply_sql_migration():
 def migrate_users():
     rows = fetch_all(
         """
-        SELECT u.*, r.name AS role_name, sp.student_id_number, sp.bio, sp.user_id AS sp_uid
+        SELECT u.*, r.name AS role_name, sp.student_id_number, sp.department, sp.program, sp.semester, sp.bio, sp.skills, sp.user_id AS sp_uid
         FROM users u
         JOIN roles r ON r.id = u.role_id
         LEFT JOIN student_profiles sp ON sp.user_id = u.id
@@ -117,6 +118,7 @@ def migrate_users():
                     "username": username,
                     "email": email,
                     "phone": phone,
+                    "avatar_url": row.get("avatar_url"),
                 },
                 metadata={"role": row["role_name"]},
                 conn=conn,
@@ -128,6 +130,7 @@ def migrate_users():
                     username = '[ENCRYPTED]',
                     email = %s,
                     phone = NULL,
+                    avatar_url = CASE WHEN avatar_url IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END,
                     password_hash = '[PBKDF2-MIGRATED]',
                     is_encrypted = TRUE
                 WHERE id = %s
@@ -142,7 +145,11 @@ def migrate_users():
                     uid,
                     {
                         "student_id_number": sid or "",
+                        "department": row.get("department") or "",
+                        "program": row.get("program") or "",
+                        "semester": row.get("semester") or "",
                         "bio": row.get("bio") or "",
+                        "skills": json.dumps(list(row.get("skills") or []), separators=(",", ":")),
                     },
                     metadata={"user_id": uid},
                     conn=conn,
@@ -151,7 +158,11 @@ def migrate_users():
                     """
                     UPDATE student_profiles
                     SET student_id_number = %s,
+                        department = '[ENCRYPTED]',
+                        program = '[ENCRYPTED]',
+                        semester = '[ENCRYPTED]',
                         bio = '',
+                        skills = '{}'::text[],
                         is_encrypted = TRUE
                     WHERE user_id = %s
                     """,
@@ -195,13 +206,23 @@ def run_migration():
     migrate_users()
     migrate_entity_table(
         "tasks", "id",
-        ["title", "description", "location_details", "rejection_reason", "flag_reason"],
-        "UPDATE tasks SET title='[ENCRYPTED]', description='[ENCRYPTED]', location_details='[ENCRYPTED]', rejection_reason=CASE WHEN rejection_reason IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END, flag_reason=CASE WHEN flag_reason IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END, is_encrypted=TRUE WHERE id=%s",
+        ["title", "description", "location_details", "attachment_name", "rejection_reason", "flag_reason"],
+        "UPDATE tasks SET title='[ENCRYPTED]', description='[ENCRYPTED]', location_details='[ENCRYPTED]', attachment_name=CASE WHEN attachment_name IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END, rejection_reason=CASE WHEN rejection_reason IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END, flag_reason=CASE WHEN flag_reason IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END, is_encrypted=TRUE WHERE id=%s",
     )
     migrate_entity_table(
         "task_submissions", "id",
-        ["submission_notes", "review_notes", "external_link"],
-        "UPDATE task_submissions SET submission_notes='[ENCRYPTED]', review_notes=CASE WHEN review_notes IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END, external_link=NULL, is_encrypted=TRUE WHERE id=%s",
+        ["submission_notes", "review_notes", "external_link", "evidence_name"],
+        "UPDATE task_submissions SET submission_notes='[ENCRYPTED]', review_notes=CASE WHEN review_notes IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END, external_link=NULL, evidence_name=CASE WHEN evidence_name IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END, is_encrypted=TRUE WHERE id=%s",
+    )
+    migrate_entity_table(
+        "moderation_actions", "id",
+        ["reason"],
+        "UPDATE moderation_actions SET reason='[ENCRYPTED]', is_encrypted=TRUE WHERE id=%s",
+    )
+    migrate_entity_table(
+        "task_reports", "id",
+        ["description", "resolution_notes"],
+        "UPDATE task_reports SET description='[ENCRYPTED]', resolution_notes=CASE WHEN resolution_notes IS NOT NULL THEN '[ENCRYPTED]' ELSE NULL END, is_encrypted=TRUE WHERE id=%s",
     )
     migrate_entity_table(
         "business_partners", "id",

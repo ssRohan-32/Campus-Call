@@ -3,8 +3,8 @@
 Organized strictly for the **CSE447 Lab Project** requirements:
 - **Exclusively asymmetric encryption** — ZERO symmetric encryption (`AES`, `DES`, `Fernet`, `ChaCha20`, or `cryptography` runtime imports).
 - **Two distinct from-scratch asymmetric encryption algorithms**:
-  1. **Chunked RSA-OAEP-2048** (Miller-Rabin primes, modular inverse, SHA-256 OAEP/MGF1) — encrypts `users`, `student_profiles`, `user_security` (TOTP secrets), `encrypted_files`, and private keys at rest via a separate external RSA-2048 KEK in `.env`.
-  2. **Chunked ECC ElGamal on NIST P-256** (Koblitz embedding + Jacobian scalar multiplication, $C_1 = rG,\ C_2 = M + rQ,\ M = C_2 - dC_1$) — encrypts `tasks`, `task_submissions`, `business_partners`, `notifications`, `activity_logs`, and `contact_messages`.
+  1. **Chunked RSA-OAEP-2048** (Miller-Rabin primes, modular inverse, SHA-256 OAEP/MGF1) — encrypts `users` (incl. `avatar_url`), `student_profiles` (`student_id_number`, `department`, `program`, `semester`, `bio`, `skills`), `user_security` (TOTP secrets), `encrypted_files`, and private keys at rest via a separate external RSA-2048 KEK in `.env`.
+  2. **Chunked ECC ElGamal on NIST P-256** (Koblitz embedding + Jacobian scalar multiplication, $C_1 = rG,\ C_2 = M + rQ,\ M = C_2 - dC_1$) — encrypts `tasks` (incl. `attachment_name`), `task_submissions` (incl. `evidence_name`), `moderation_actions` (`reason`), `task_reports` (`description`, `resolution_notes`), `business_partners`, `notifications`, `activity_logs`, and `contact_messages`.
 - **All cryptographic primitives written from scratch** without framework encryption helpers.
 
 ## Folder Map for Faculty Walkthrough

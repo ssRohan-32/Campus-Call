@@ -1,13 +1,13 @@
 import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { LogIn, Shield, Eye, EyeOff, KeyRound, ArrowLeft, Smartphone } from 'lucide-react';
+import { LogIn, Shield, Eye, EyeOff, KeyRound, ArrowLeft, Smartphone, CheckCircle2, Copy, ArrowRight } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { DEMO_ACCOUNTS } from '../../utils/constants';
 import { homeRouteForRole } from '../../utils/format';
 
 export default function LoginPage() {
-  const { login, verify2faLogin } = useAuth();
+  const { login, verify2faLogin, verify2faEnrollment } = useAuth();
   const toast = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -18,8 +18,11 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // Step 2: 2FA verification state
+  // Step 2: 2FA verification or mandatory first-time enrollment state
   const [challengeId, setChallengeId] = useState(null);
+  const [enrollData, setEnrollData] = useState(null);
+  const [recoveryCodes, setRecoveryCodes] = useState([]);
+  const [enrolledUser, setEnrolledUser] = useState(null);
   const [useRecovery, setUseRecovery] = useState(false);
   const [otpCode, setOtpCode] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
@@ -41,12 +44,16 @@ export default function LoginPage() {
     try {
       const res = await login(email.trim(), password);
       if (res.requires_2fa) {
+        setEnrollData(null);
         setChallengeId(res.challenge_id);
         setOtpCode('');
         setRecoveryCode('');
         toast.info('Password verified. Enter your authenticator code to finish signing in.');
-      } else {
-        finishLogin(res.user);
+      } else if (res.requires_2fa_enrollment) {
+        setChallengeId(null);
+        setEnrollData(res);
+        setOtpCode('');
+        toast.info('Two-factor authentication is mandatory. Scan the QR code to finish signing in.');
       }
     } catch (err) {
       setError(err.message);
@@ -65,6 +72,23 @@ export default function LoginPage() {
         recoveryCode: useRecovery ? recoveryCode.trim() : undefined,
       });
       finishLogin(user);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const submitEnrollment = async (e) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+    try {
+      const res = await verify2faEnrollment(enrollData.challenge_id, otpCode.trim());
+      setRecoveryCodes(res.recovery_codes || []);
+      setEnrolledUser(res.user);
+      setEnrollData(null);
+      toast.success('Mandatory 2FA enabled! Save your recovery codes before continuing.');
     } catch (err) {
       setError(err.message);
     } finally {
@@ -98,6 +122,8 @@ export default function LoginPage() {
                   type="button"
                   onClick={() => {
                     setChallengeId(null);
+                    setEnrollData(null);
+                    setEnrolledUser(null);
                     setEmail(acc.email);
                     setPassword(acc.pass);
                     setError('');
@@ -116,7 +142,105 @@ export default function LoginPage() {
         </div>
 
         <div className="p-8 sm:p-10 lg:col-span-7">
-          {!challengeId ? (
+          {enrolledUser ? (
+            <div className="animate-fade-in text-center">
+              <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-campusgreen-50 text-campusgreen-600">
+                <CheckCircle2 className="h-8 w-8" />
+              </div>
+              <h2 className="text-xl font-bold text-navy-900">Save Your Recovery Codes</h2>
+              <p className="mt-1.5 text-xs text-slate-600">
+                Two-factor authentication is now enabled and mandatory for your account. Store these one-time codes safely (only HMAC-SHA256 hashes are saved in PostgreSQL).
+              </p>
+              <div className="my-5 grid grid-cols-2 gap-2 rounded-2xl border border-slate-200 bg-slate-50 p-4 font-mono text-sm font-bold text-navy-900">
+                {recoveryCodes.map((c) => (
+                  <div key={c} className="rounded-lg bg-white px-3 py-2 ring-1 ring-slate-200">{c}</div>
+                ))}
+              </div>
+              <div className="flex flex-wrap justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(recoveryCodes.join('\n'));
+                    toast.info('Copied all recovery codes.');
+                  }}
+                  className="btn-secondary"
+                >
+                  <Copy className="h-4 w-4" /> Copy Codes
+                </button>
+                <button type="button" onClick={() => finishLogin(enrolledUser)} className="btn-primary">
+                  Continue to Dashboard <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          ) : enrollData ? (
+            <div className="animate-fade-in">
+              <button
+                type="button"
+                onClick={() => {
+                  setEnrollData(null);
+                  setError('');
+                }}
+                className="mb-4 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-navy-900"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" /> Back to password step
+              </button>
+
+              <div className="flex items-center gap-3">
+                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-skyaccent-50 text-skyaccent-700">
+                  <Smartphone className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-xl font-bold text-navy-900">Mandatory 2FA Setup</h2>
+                  <p className="text-xs text-slate-500">
+                    Step 2 of 2 — Scan the QR code before any session is issued
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-5 flex flex-col items-center gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 sm:flex-row">
+                <img
+                  src={enrollData.qr_code_data_uri}
+                  alt="TOTP Authenticator QR Code"
+                  className="h-36 w-36 rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm"
+                />
+                <div className="min-w-0 flex-1 text-center sm:text-left">
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">Manual Entry Secret</p>
+                  <code className="mt-1 block break-all rounded-lg bg-white px-3 py-2 font-mono text-xs font-bold text-navy-900 ring-1 ring-slate-200">
+                    {enrollData.secret_manual_entry}
+                  </code>
+                  <p className="mt-2 text-[11px] text-slate-500">
+                    Encrypted in PostgreSQL with pure RSA-OAEP-2048.
+                  </p>
+                </div>
+              </div>
+
+              {error && (
+                <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-700">
+                  {error}
+                </div>
+              )}
+
+              <form onSubmit={submitEnrollment} className="mt-5 space-y-4">
+                <div>
+                  <label className="label-text">6-Digit Authenticator Code (TOTP)</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    autoFocus
+                    className="input-field text-center font-mono text-2xl font-bold tracking-[0.4em]"
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                  />
+                </div>
+                <button type="submit" disabled={loading || otpCode.length !== 6} className="btn-green w-full py-3">
+                  {loading ? 'Verifying OTP...' : 'Enable 2FA & Sign In'}
+                </button>
+              </form>
+            </div>
+          ) : !challengeId ? (
             <>
               <h2 className="text-xl font-bold text-navy-900">Account Login</h2>
               <p className="mt-1 text-sm text-slate-500">

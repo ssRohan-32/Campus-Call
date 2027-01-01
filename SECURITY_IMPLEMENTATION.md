@@ -33,8 +33,8 @@ flowchart LR
 | `CRYPTO_KEK_RSA_PUB_B64` / `PRIV_B64` | `.env` (outside DB) | Separate external RSA-2048 KEK | Encrypting RSA & ECC private keys at rest in `crypto_keys` (`RSA-OAEP-2048-KEK`) |
 | `CRYPTO_HMAC_KEY_HEX` | `.env` (outside DB) | 256-bit HMAC-SHA256 Key | Canonical integrity MACs on `encrypted_records`, `crypto_keys`, `encrypted_files`, and `user_security.role_hmac` |
 | `CRYPTO_BLIND_INDEX_KEY_HEX` | `.env` (outside DB) | 256-bit HMAC-SHA256 Key | Deterministic blind indexes (`email`, `username`, `student_id`) & hashed recovery codes |
-| `rsa_encryption` keypair | `crypto_keys` (priv RSA-KEK encrypted) | Chunked **RSA-OAEP-2048** | Directly encrypting `users`, `student_profiles`, `user_security` TOTP secrets, and uploaded `.enc` files |
-| `ecc_encryption` keypair | `crypto_keys` (priv RSA-KEK encrypted) | Chunked **ECC ElGamal (NIST P-256)** | Directly encrypting `tasks`, `task_submissions`, `business_partners`, `notifications`, `activity_logs`, `contact_messages` |
+| `rsa_encryption` keypair | `crypto_keys` (priv RSA-KEK encrypted) | Chunked **RSA-OAEP-2048** | Directly encrypting `users` (incl. `avatar_url`), `student_profiles` (`student_id_number`, `department`, `program`, `semester`, `bio`, `skills`), `user_security` TOTP secrets, and uploaded `.enc` files |
+| `ecc_encryption` keypair | `crypto_keys` (priv RSA-KEK encrypted) | Chunked **ECC ElGamal (NIST P-256)** | Directly encrypting `tasks` (incl. `attachment_name`), `task_submissions` (incl. `evidence_name`), `moderation_actions` (`reason`), `task_reports` (`description`, `resolution_notes`), `business_partners`, `notifications`, `activity_logs`, `contact_messages` |
 | `ecc_signing` keypair | `crypto_keys` (priv RSA-KEK encrypted) | **ECDSA on NIST P-256** (RFC 6979) | Signing & verifying custom access tokens (never reused for encryption!) |
 
 ---

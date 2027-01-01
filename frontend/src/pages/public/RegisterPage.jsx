@@ -1,13 +1,12 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { UserPlus, ShieldCheck, CheckCircle2, Copy, Smartphone, ArrowRight } from 'lucide-react';
-import { api } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { BRACU_DEPARTMENTS } from '../../utils/constants';
 
 export default function RegisterPage() {
-  const { register, refreshMe } = useAuth();
+  const { register, verify2faEnrollment } = useAuth();
   const toast = useToast();
   const navigate = useNavigate();
 
@@ -57,7 +56,7 @@ export default function RegisterPage() {
     }
     setLoading(true);
     try {
-      await register({
+      const enr = await register({
         full_name: form.full_name,
         username: form.username.trim() || undefined,
         email: form.email,
@@ -69,8 +68,7 @@ export default function RegisterPage() {
         password: form.password,
         academic_integrity_agreed: form.academic_integrity_agreed,
       });
-      toast.success('Account created & PII encrypted! Set up Two-Factor Authentication next.');
-      const enr = await api.post('/auth/2fa/enroll');
+      toast.info('Account created & encrypted! Complete mandatory 2FA verification to unlock access.');
       setEnrollData(enr);
       setStep('enroll');
     } catch (err) {
@@ -85,11 +83,10 @@ export default function RegisterPage() {
     setError('');
     setLoading(true);
     try {
-      const res = await api.post('/auth/2fa/verify-enrollment', { otp_code: otp });
+      const res = await verify2faEnrollment(enrollData.challenge_id, otp);
       setRecoveryCodes(res.recovery_codes || []);
-      await refreshMe();
       setStep('codes');
-      toast.success('Two-Factor Authentication enabled!');
+      toast.success('Two-Factor Authentication verified! Your session is now active.');
     } catch (err) {
       setError(err.message);
     } finally {
@@ -152,12 +149,12 @@ export default function RegisterPage() {
                 placeholder="000000"
               />
             </div>
-            <div className="flex flex-wrap justify-between gap-3">
-              <button type="button" onClick={() => navigate('/student/dashboard', { replace: true })} className="btn-secondary">
-                Skip for Now
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs font-medium text-amber-700">
+                Mandatory step: no session or dashboard access is granted until OTP is verified.
+              </p>
               <button type="submit" disabled={loading || otp.length !== 6} className="btn-green">
-                {loading ? 'Verifying...' : 'Verify & Enable 2FA'}
+                {loading ? 'Verifying...' : 'Verify OTP & Activate Account'}
               </button>
             </div>
           </form>

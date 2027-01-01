@@ -28,7 +28,7 @@ from ..validators import (
     validate_email,
     validate_optional_url,
 )
-from .notification_service import create_notification, decrypt_activity_logs, log_activity
+from .notification_service import create_notification, decrypt_activity_logs, log_activity, record_moderation_action
 from .reward_service import REWARD_BASE_SELECT, serialize_reward
 
 
@@ -161,9 +161,9 @@ def list_users_by_role(role_name: str, search: str, status_filter: str | None, p
             "last_login_at": r["last_login_at"].isoformat() if r["last_login_at"] else None,
             "created_at": r["created_at"].isoformat(),
             "student_id_number": sf.get("student_id_number", r["student_id_number"]),
-            "department": r["department"],
-            "program": r["program"],
-            "semester": r["semester"],
+            "department": sf.get("department", r["department"]),
+            "program": sf.get("program", r["program"]),
+            "semester": sf.get("semester", r["semester"]),
             "points_balance": int(r["points_balance"] or 0),
             "lifetime_points_earned": int(r["lifetime_points_earned"] or 0),
             "total_points_redeemed": int(r["total_points_redeemed"] or 0),
@@ -285,9 +285,13 @@ def set_user_status(admin: dict, user_id: int, data: dict, ip_address: str | Non
             raise ValidationError("Cannot modify another SuperAdmin's status here.")
         execute("UPDATE users SET status = %s WHERE id = %s", (new_status, user_id), conn=conn)
         action_type = "suspend_user" if new_status == "suspended" else "reactivate_user"
-        execute("INSERT INTO moderation_actions (moderator_id, target_type, target_id, action_type, reason) VALUES (%s, 'user', %s, %s, %s)", (admin["id"], user_id, action_type, reason or f"Account set to {new_status}."), conn=conn)
+        record_moderation_action(
+            admin["id"], "user", user_id, action_type,
+            reason or f"Account set to {new_status}.",
+            conn=conn,
+        )
         create_notification(user_id, "Account Reactivated" if new_status == "active" else "Account Suspended", "Your account has been reactivated." if new_status == "active" else f"Your account was suspended. {reason}", "system", "/student/profile" if target["role"] == "student" else None, conn=conn)
-        log_activity(admin["id"], admin["role"], action_type, "user", user_id, f"Set user #{user_id} ({target['role']}) status to {new_status}.", {"reason": reason}, ip_address=ip_address, conn=conn)
+        log_activity(admin["id"], admin["role"], action_type, "user", user_id, f"Set user #{user_id} ({target['role']}) status to {new_status}.", {"status": new_status}, ip_address=ip_address, conn=conn)
         record_security_event(action_type, "success", admin["id"], "warning" if new_status == "suspended" else "info", ip_address, metadata={"target_user_id": user_id, "role": target["role"]}, conn=conn)
 
     if new_status == "suspended":

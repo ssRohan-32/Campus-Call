@@ -4,10 +4,11 @@ from __future__ import annotations
 from flask import Blueprint, g, jsonify, make_response, request
 
 from ...auth import load_user_by_id, require_auth
-from ...errors import UnauthorizedError
+from ...errors import ForbiddenError, UnauthorizedError
 from ...services.auth_service import (
     change_password,
     confirm_totp_enrollment,
+    confirm_totp_enrollment_challenge,
     disable_totp,
     login_step_one,
     login_step_two_verify,
@@ -37,12 +38,8 @@ def register():
     result = register_student(
         data, ip_address=request.remote_addr, user_agent=request.headers.get("User-Agent")
     )
-    resp = make_response(
-        jsonify({"user": result["user"], "requires_2fa": False, "message": "Account created securely."}),
-        201,
-    )
-    attach_session_cookies(resp, result["session"])
-    return resp
+    # ZERO session cookies issued until mandatory TOTP OTP verification succeeds!
+    return jsonify({**result, "message": "Account created. Scan the QR code and verify your 6-digit OTP to activate access."}), 201
 
 
 @auth_bp.post("/login")
@@ -51,14 +48,8 @@ def login():
     result = login_step_one(
         data, ip_address=request.remote_addr, user_agent=request.headers.get("User-Agent")
     )
-    if result.get("requires_2fa"):
-        return jsonify(result), 200
-    resp = make_response(
-        jsonify({"requires_2fa": False, "user": result["user"]}),
-        200,
-    )
-    attach_session_cookies(resp, result["session"])
-    return resp
+    # ZERO session cookies issued in Step 1 for any role (always requires 2FA login or enrollment!)
+    return jsonify(result), 200
 
 
 @auth_bp.post("/login/verify-2fa")
@@ -82,6 +73,8 @@ def refresh():
         raw_refresh, ip_address=request.remote_addr, user_agent=request.headers.get("User-Agent")
     )
     user = load_user_by_id(bundle["user_id"])
+    if not user or not user.get("totp_enabled"):
+        raise ForbiddenError("Two-factor authentication enrollment is mandatory before refreshing a session.")
     resp = make_response(jsonify({"user": serialize_user(user), "refreshed": True}), 200)
     attach_session_cookies(resp, bundle)
     return resp
@@ -166,30 +159,60 @@ def edit_password():
     return resp
 
 
-# ---------- 2FA Management ----------
+# ---------- 2FA Management (Mandatory Across All Roles) ----------
 @auth_bp.post("/2fa/enroll")
 @require_auth
 def enroll_2fa():
-    result = start_totp_enrollment(g.current_user, ip_address=request.remote_addr)
+    """Start authenticated authenticator re-binding (requires current password)."""
+    data = request.get_json(silent=True) or {}
+    pw = require_str(data, "current_password", "Current password", min_len=1) if g.current_user.get("totp_enabled") else None
+    result = start_totp_enrollment(g.current_user, current_password=pw, ip_address=request.remote_addr)
     return jsonify(result), 200
 
 
 @auth_bp.post("/2fa/verify-enrollment")
-@require_auth
 def verify_enroll_2fa():
+    """Complete mandatory pre-auth 2FA enrollment (challenge_id + otp_code -> sets session cookies)
+    OR authenticated authenticator re-binding (active session + otp_code).
+    """
     data = request.get_json(silent=True) or {}
     otp = require_str(data, "otp_code", "6-digit OTP code", min_len=6, max_len=12)
-    result = confirm_totp_enrollment(g.current_user, otp, ip_address=request.remote_addr)
-    return jsonify({**result, "message": "Two-factor authentication is now enabled!"}), 200
+    challenge_id = (data.get("challenge_id") or "").strip()
+
+    if challenge_id:
+        result = confirm_totp_enrollment_challenge(
+            challenge_id,
+            otp,
+            ip_address=request.remote_addr,
+            user_agent=request.headers.get("User-Agent"),
+        )
+        resp = make_response(
+            jsonify(
+                {
+                    "user": result["user"],
+                    "totp_enabled": True,
+                    "recovery_codes": result["recovery_codes"],
+                    "message": "Two-factor authentication enabled! Access granted.",
+                }
+            ),
+            200,
+        )
+        attach_session_cookies(resp, result["session"])
+        return resp
+
+    # Authenticated re-bind path (user already logged in with mandatory 2FA)
+    from ...auth import _authenticate_request
+    user = _authenticate_request(check_csrf=True)
+    result = confirm_totp_enrollment(user, otp, ip_address=request.remote_addr)
+    return jsonify({**result, "message": "Authenticator app updated successfully!"}), 200
 
 
 @auth_bp.post("/2fa/disable")
 @require_auth
 def disable_2fa():
     data = request.get_json(silent=True) or {}
-    pw = require_str(data, "current_password", "Current password", min_len=1)
-    result = disable_totp(g.current_user, pw, ip_address=request.remote_addr)
-    return jsonify({**result, "message": "Two-factor authentication has been disabled."}), 200
+    pw = str(data.get("current_password") or "")
+    disable_totp(g.current_user, pw, ip_address=request.remote_addr)
 
 
 @auth_bp.post("/2fa/recovery-codes/regenerate")

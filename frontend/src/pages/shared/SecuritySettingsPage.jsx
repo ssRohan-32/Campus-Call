@@ -31,8 +31,8 @@ export default function SecuritySettingsPage() {
   const [recoveryCodes, setRecoveryCodes] = useState([]);
   const [codesModal, setCodesModal] = useState(false);
 
-  // Reauth modals
-  const [disableModal, setDisableModal] = useState(false);
+  // Reauth modals (mandatory 2FA cannot be disabled — only re-bound or recovery codes rotated)
+  const [rebindModal, setRebindModal] = useState(false);
   const [regenModal, setRegenModal] = useState(false);
   const [password, setPassword] = useState('');
   const [logoutAllOpen, setLogoutAllOpen] = useState(false);
@@ -50,10 +50,13 @@ export default function SecuritySettingsPage() {
     loadSessions();
   }, [loadSessions]);
 
-  const startEnroll = async () => {
+  const startRebind = async (e) => {
+    e.preventDefault();
     setBusy(true);
     try {
-      const res = await api.post('/auth/2fa/enroll');
+      const res = await api.post('/auth/2fa/enroll', { current_password: password });
+      setRebindModal(false);
+      setPassword('');
       setEnrollData(res);
       setOtp('');
     } catch (err) {
@@ -72,23 +75,7 @@ export default function SecuritySettingsPage() {
       setRecoveryCodes(res.recovery_codes || []);
       setCodesModal(true);
       await refreshMe();
-      toast.success('Two-factor authentication enabled!');
-    } catch (err) {
-      toast.error(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDisable = async (e) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      await api.post('/auth/2fa/disable', { current_password: password });
-      setDisableModal(false);
-      setPassword('');
-      await refreshMe();
-      toast.info('Two-factor authentication disabled.');
+      toast.success('Authenticator app updated successfully!');
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -221,12 +208,8 @@ export default function SecuritySettingsPage() {
             <Smartphone className="h-4 w-4 text-navy-700" /> Two-Factor Auth (TOTP)
           </div>
           <div className="mt-2 flex items-center gap-2">
-            <Badge tone={sec.totp_enabled ? 'green' : 'amber'}>
-              {sec.totp_enabled ? 'Enabled' : 'Not Enabled'}
-            </Badge>
-            {sec.totp_enabled && (
-              <span className="text-xs text-slate-500">{sec.recovery_codes_remaining} recovery codes left</span>
-            )}
+            <Badge tone="green">Mandatory (Active)</Badge>
+            <span className="text-xs text-slate-500">{sec.recovery_codes_remaining} recovery codes left</span>
           </div>
         </div>
       </div>
@@ -239,24 +222,16 @@ export default function SecuritySettingsPage() {
               <KeyRound className="h-5 w-5 text-skyaccent-600" /> Two-Factor Authentication (RFC 6238 TOTP)
             </h2>
             <p className="mt-1 text-sm text-slate-600">
-              Protect logins with an authenticator app code. Your TOTP secret is encrypted in PostgreSQL and OTP replay is blocked.
+              Mandatory across all CampusCall roles — 2FA cannot be disabled. Your TOTP secret is encrypted in PostgreSQL with pure RSA-OAEP-2048 and OTP replay is blocked.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            {!sec.totp_enabled ? (
-              <button onClick={startEnroll} disabled={busy} className="btn-green">
-                <Smartphone className="h-4 w-4" /> Enable 2FA
-              </button>
-            ) : (
-              <>
-                <button onClick={() => { setPassword(''); setRegenModal(true); }} className="btn-secondary">
-                  <RefreshCw className="h-4 w-4" /> Regenerate Codes
-                </button>
-                <button onClick={() => { setPassword(''); setDisableModal(true); }} className="btn-danger">
-                  Disable 2FA
-                </button>
-              </>
-            )}
+            <button onClick={() => { setPassword(''); setRegenModal(true); }} className="btn-secondary">
+              <RefreshCw className="h-4 w-4" /> Regenerate Codes
+            </button>
+            <button onClick={() => { setPassword(''); setRebindModal(true); }} className="btn-primary">
+              <Smartphone className="h-4 w-4" /> Re-bind Authenticator
+            </button>
           </div>
         </div>
       </div>
@@ -344,14 +319,16 @@ export default function SecuritySettingsPage() {
         </div>
       </Modal>
 
-      {/* Disable 2FA Modal */}
-      <Modal open={disableModal} onClose={() => setDisableModal(false)} title="Disable Two-Factor Authentication" size="sm">
-        <form onSubmit={handleDisable} className="space-y-4">
-          <p className="text-sm text-slate-600">Confirm your password to disable 2FA on your account.</p>
+      {/* Re-bind Authenticator Modal (password reauth; never disables 2FA) */}
+      <Modal open={rebindModal} onClose={() => setRebindModal(false)} title="Re-bind Authenticator App" size="sm">
+        <form onSubmit={startRebind} className="space-y-4">
+          <p className="text-sm text-slate-600">
+            Mandatory 2FA remains active until your new authenticator app code is verified. Enter your current password to generate a new QR code.
+          </p>
           <input type="password" required className="input-field" placeholder="Current password" value={password} onChange={(e) => setPassword(e.target.value)} />
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setDisableModal(false)} className="btn-secondary">Cancel</button>
-            <button type="submit" disabled={busy} className="btn-danger">Disable 2FA</button>
+            <button type="button" onClick={() => setRebindModal(false)} className="btn-secondary">Cancel</button>
+            <button type="submit" disabled={busy} className="btn-primary">Generate New QR</button>
           </div>
         </form>
       </Modal>

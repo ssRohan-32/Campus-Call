@@ -17,18 +17,61 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
 from app import create_app  # noqa: E402
-from app.db import execute, fetch_one  # noqa: E402
+from app.db import execute, fetch_all, fetch_one  # noqa: E402
 from app.security.authentication.token_signing import sign_access_token  # noqa: E402
-from app.security.authentication.two_factor import TOTP_PERIOD, compute_totp_code  # noqa: E402
+from app.security.authentication.two_factor import TOTP_PERIOD, compute_totp_code, decrypt_totp_secret  # noqa: E402
 from app.security.key_management.key_rotation import rotate_key  # noqa: E402
 from app.security.services.integrity_service import compute_role_hmac  # noqa: E402
+
+DEMO_EMAILS_TO_RESTORE = [
+    "admin@campuscall.bracu.ac.bd",
+    "moderator@campuscall.bracu.ac.bd",
+    "rafiq.ahmed@g.bracu.ac.bd",
+    "nusrat.jahan@g.bracu.ac.bd",
+]
 
 
 @pytest.fixture(scope="module")
 def app():
     application = create_app()
     application.config.update(TESTING=True)
+    # Snapshot initial 2FA state for all demo users so tests leave DB cleanly ready for faculty QR demo
+    orig_rows = fetch_all(
+        """
+        SELECT user_id, totp_enabled, totp_secret_enc, totp_pending_secret_enc,
+               totp_last_timestep, totp_failed_attempts, totp_locked_until,
+               recovery_codes_hashes, recovery_codes_remaining
+        FROM user_security
+        """
+    )
     yield application
+    from psycopg.types.json import Jsonb
+    for r in orig_rows:
+        execute(
+            """
+            UPDATE user_security
+            SET totp_enabled = %s,
+                totp_secret_enc = %s,
+                totp_pending_secret_enc = %s,
+                totp_last_timestep = %s,
+                totp_failed_attempts = %s,
+                totp_locked_until = %s,
+                recovery_codes_hashes = %s,
+                recovery_codes_remaining = %s
+            WHERE user_id = %s
+            """,
+            (
+                r["totp_enabled"],
+                Jsonb(r["totp_secret_enc"]) if r["totp_secret_enc"] is not None else None,
+                Jsonb(r["totp_pending_secret_enc"]) if r["totp_pending_secret_enc"] is not None else None,
+                r["totp_last_timestep"],
+                r["totp_failed_attempts"],
+                r["totp_locked_until"],
+                Jsonb(r["recovery_codes_hashes"] or []),
+                r["recovery_codes_remaining"],
+                r["user_id"],
+            ),
+        )
 
 
 def get_cookie_val(client, name):
@@ -42,25 +85,69 @@ def csrf_headers(client):
 
 
 def login_client(app, email, password):
+    """Log in through the REAL mandatory 2FA flow (enroll or verify OTP) with zero bypass."""
     c = app.test_client()
     r = c.post("/api/auth/login", json={"email": email, "password": password})
     assert r.status_code == 200, r.get_json()
-    return c, r.get_json()
+    body = r.get_json()
+    # Step 1 MUST NEVER issue session cookies for any role!
+    assert get_cookie_val(c, "cc_access_token") is None
+    assert get_cookie_val(c, "cc_refresh_token") is None
+
+    if body.get("requires_2fa_enrollment"):
+        secret_b32 = body["secret_manual_entry"]
+        otp = compute_totp_code(secret_b32, int(time.time() // TOTP_PERIOD))
+        v = c.post(
+            "/api/auth/2fa/verify-enrollment",
+            json={"challenge_id": body["challenge_id"], "otp_code": otp},
+        )
+        assert v.status_code == 200, v.get_json()
+        return c, v.get_json()
+
+    assert body.get("requires_2fa") is True, body
+    # Simulate waiting for next 30s TOTP window between automated test logins
+    chl_row = fetch_one("SELECT user_id FROM auth_challenges WHERE challenge_id = %s", (body["challenge_id"],))
+    sec_row = fetch_one("SELECT totp_secret_enc FROM user_security WHERE user_id = %s", (chl_row["user_id"],))
+    execute("UPDATE user_security SET totp_last_timestep = NULL WHERE user_id = %s", (chl_row["user_id"],))
+    secret_b32 = decrypt_totp_secret(chl_row["user_id"], sec_row["totp_secret_enc"])
+    otp = compute_totp_code(secret_b32, int(time.time() // TOTP_PERIOD))
+    v = c.post("/api/auth/login/verify-2fa", json={"challenge_id": body["challenge_id"], "otp_code": otp})
+    assert v.status_code == 200, v.get_json()
+    return c, v.get_json()
 
 
 def test_database_stores_no_plaintext_pii(app):
-    u = fetch_one("SELECT full_name, username, email, phone, is_encrypted FROM users LIMIT 1")
+    u = fetch_one("SELECT full_name, username, email, phone, avatar_url, is_encrypted FROM users LIMIT 1")
     assert u["is_encrypted"] is True
     assert u["full_name"] == "[ENCRYPTED]"
     assert u["username"] == "[ENCRYPTED]"
     assert u["email"].endswith("@encrypted.local")
     assert u["phone"] is None
+    assert u["avatar_url"] in (None, "[ENCRYPTED]")
 
-    t = fetch_one("SELECT title, description, location_details, is_encrypted FROM tasks LIMIT 1")
+    sp = fetch_one("SELECT student_id_number, department, program, semester, skills, is_encrypted FROM student_profiles LIMIT 1")
+    assert sp["is_encrypted"] is True
+    assert sp["student_id_number"].startswith("ENC-")
+    assert sp["department"] == "[ENCRYPTED]"
+    assert sp["program"] == "[ENCRYPTED]"
+    assert sp["semester"] == "[ENCRYPTED]"
+    assert sp["skills"] == []
+
+    t = fetch_one("SELECT title, description, location_details, attachment_name, is_encrypted FROM tasks LIMIT 1")
     assert t["is_encrypted"] is True
     assert t["title"] == "[ENCRYPTED]"
     assert t["description"] == "[ENCRYPTED]"
     assert t["location_details"] == "[ENCRYPTED]"
+    assert t["attachment_name"] in (None, "[ENCRYPTED]")
+
+    bad_ma = fetch_one("SELECT COUNT(*) AS cnt FROM moderation_actions WHERE is_encrypted = FALSE OR reason <> '[ENCRYPTED]'")["cnt"]
+    assert bad_ma == 0
+    bad_tr = fetch_one("SELECT COUNT(*) AS cnt FROM task_reports WHERE is_encrypted = FALSE OR description <> '[ENCRYPTED]' OR (resolution_notes IS NOT NULL AND resolution_notes <> '[ENCRYPTED]')")["cnt"]
+    assert bad_tr == 0
+    bad_att = fetch_one("SELECT COUNT(*) AS cnt FROM tasks WHERE attachment_name IS NOT NULL AND attachment_name <> '[ENCRYPTED]'")["cnt"]
+    assert bad_att == 0
+    bad_ev = fetch_one("SELECT COUNT(*) AS cnt FROM task_submissions WHERE evidence_name IS NOT NULL AND evidence_name <> '[ENCRYPTED]'")["cnt"]
+    assert bad_ev == 0
 
     # Blind indexes exist and are 64-hex HMAC-SHA256 digests
     us = fetch_one("SELECT email_blind_index, password_algo, password_iterations FROM user_security LIMIT 1")
@@ -104,25 +191,60 @@ def test_2fa_enrollment_login_replay_and_recovery_codes(app):
         },
     )
     assert reg.status_code == 201, reg.get_json()
-    uid = reg.get_json()["user"]["id"]
+    reg_body = reg.get_json()
+    assert reg_body["requires_2fa_enrollment"] is True
+    assert reg_body["qr_code_data_uri"].startswith("data:image/svg+xml;base64,")
+    secret_b32 = reg_body["secret_manual_entry"]
+    enroll_chl = reg_body["challenge_id"]
+
+    # CRITICAL: ZERO session cookies and NO dashboard access before OTP verification!
+    assert get_cookie_val(c, "cc_access_token") is None
+    assert get_cookie_val(c, "cc_refresh_token") is None
+    assert c.get("/api/auth/me").status_code == 401
+    assert c.get("/api/users/dashboard").status_code == 401
+    assert c.get("/api/tasks").status_code == 401
+
+    uid = fetch_one("SELECT user_id FROM auth_challenges WHERE challenge_id = %s", (enroll_chl,))["user_id"]
 
     try:
-        # Enroll 2FA
-        enr = c.post("/api/auth/2fa/enroll", headers=csrf_headers(c))
-        assert enr.status_code == 200
-        secret_b32 = enr.get_json()["secret_manual_entry"]
-        assert enr.get_json()["qr_code_data_uri"].startswith("data:image/svg+xml;base64,")
+        # Logging in again BEFORE completing enrollment MUST still force enrollment & issue ZERO cookies!
+        c_pre = app.test_client()
+        pre_login = c_pre.post("/api/auth/login", json={"email": email, "password": "StrongPassword@1"})
+        assert pre_login.status_code == 200
+        assert pre_login.get_json()["requires_2fa_enrollment"] is True
+        assert get_cookie_val(c_pre, "cc_access_token") is None
+        fresh_secret = pre_login.get_json()["secret_manual_entry"]
+        fresh_chl = pre_login.get_json()["challenge_id"]
 
-        # Verify enrollment with live OTP
+        # Verify mandatory enrollment with live OTP -> ONLY NOW session cookies are issued!
         cur_step = int(time.time() // TOTP_PERIOD)
-        otp_now = compute_totp_code(secret_b32, cur_step)
-        ver_enr = c.post("/api/auth/2fa/verify-enrollment", json={"otp_code": otp_now}, headers=csrf_headers(c))
+        otp_now = compute_totp_code(fresh_secret, cur_step)
+        ver_enr = c_pre.post(
+            "/api/auth/2fa/verify-enrollment",
+            json={"challenge_id": fresh_chl, "otp_code": otp_now},
+        )
         assert ver_enr.status_code == 200, ver_enr.get_json()
+        assert get_cookie_val(c_pre, "cc_access_token") is not None
+        assert c_pre.get("/api/auth/me").status_code == 200
         recovery_codes = ver_enr.get_json()["recovery_codes"]
         assert len(recovery_codes) == 8
 
+        # Disabling mandatory 2FA MUST be blocked (403 Forbidden)!
+        dis = c_pre.post(
+            "/api/auth/2fa/disable",
+            json={"current_password": "StrongPassword@1"},
+            headers=csrf_headers(c_pre),
+        )
+        assert dis.status_code == 403
+
+        # Stale cookie for an unenrolled user MUST also be blocked (403 Forbidden)!
+        execute("UPDATE user_security SET totp_enabled = FALSE WHERE user_id = %s", (uid,))
+        assert c_pre.get("/api/auth/me").status_code == 403
+        assert c_pre.post("/api/auth/refresh").status_code == 403
+        execute("UPDATE user_security SET totp_enabled = TRUE WHERE user_id = %s", (uid,))
+
         # Logout
-        c.post("/api/auth/logout", headers=csrf_headers(c))
+        c_pre.post("/api/auth/logout", headers=csrf_headers(c_pre))
 
         # Login step 1 returns challenge and MUST NOT set access cookie
         c2 = app.test_client()
@@ -136,8 +258,8 @@ def test_2fa_enrollment_login_replay_and_recovery_codes(app):
         replay = c2.post("/api/auth/login/verify-2fa", json={"challenge_id": chl_id, "otp_code": otp_now})
         assert replay.status_code == 401
 
-        # Next valid OTP timestep succeeds (simulate +1 drift step allowed!)
-        next_otp = compute_totp_code(secret_b32, cur_step + 1)
+        # Next valid OTP timestep succeeds (+1 drift step allowed)
+        next_otp = compute_totp_code(fresh_secret, cur_step + 1)
         ok2 = c2.post("/api/auth/login/verify-2fa", json={"challenge_id": chl_id, "otp_code": next_otp})
         assert ok2.status_code == 200, ok2.get_json()
         assert get_cookie_val(c2, "cc_access_token") is not None
@@ -244,6 +366,11 @@ def test_ownership_rbac_and_encrypted_file_upload(app):
     file_id = file_url.rsplit("/", 1)[-1]
 
     try:
+        # Verify attachment_name column in tasks is scrubbed (encrypted via ECC ElGamal!)
+        raw_task = fetch_one("SELECT attachment_name FROM tasks WHERE id = %s", (task["id"],))
+        assert raw_task["attachment_name"] == "[ENCRYPTED]"
+        assert task["attachment_name"] == "campus_note.txt"
+
         # Verify on-disk file is ciphertext (does NOT contain plaintext!)
         ef = fetch_one("SELECT storage_path, wrap_algorithm, wrapped_dek_b64, nonce_b64 FROM encrypted_files WHERE file_id = %s", (file_id,))
         assert ef["wrap_algorithm"] == "RSA-OAEP-2048"
