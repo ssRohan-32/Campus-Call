@@ -5,15 +5,30 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 ROOT_DIR = BASE_DIR.parent
 
-# Load root .env first, then backend/.env if present
 load_dotenv(ROOT_DIR / ".env")
 load_dotenv(BASE_DIR / ".env", override=True)
 
 
 class Config:
     SECRET_KEY = os.getenv("SECRET_KEY", "dev-insecure-fallback-secret-key")
-    JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", SECRET_KEY)
-    JWT_EXPIRES_HOURS = int(os.getenv("JWT_EXPIRES_HOURS", "24"))
+
+    # External Cryptographic Keys (stored outside PostgreSQL via environment variables)
+    CRYPTO_KEK_HEX = os.getenv("CRYPTO_KEK_HEX", "")
+    CRYPTO_HMAC_KEY_HEX = os.getenv("CRYPTO_HMAC_KEY_HEX", "")
+    CRYPTO_BLIND_INDEX_KEY_HEX = os.getenv("CRYPTO_BLIND_INDEX_KEY_HEX", "")
+
+    # Password Hashing Policy (custom PBKDF2-HMAC-SHA256)
+    PBKDF2_ITERATIONS = int(os.getenv("PBKDF2_ITERATIONS", "600000"))
+
+    # Session & Cookie Security (custom ECDSA-P256 tokens + refresh rotation)
+    ACCESS_TOKEN_TTL_SECONDS = int(os.getenv("ACCESS_TOKEN_TTL_SECONDS", "900"))       # 15 min
+    REFRESH_TOKEN_TTL_SECONDS = int(os.getenv("REFRESH_TOKEN_TTL_SECONDS", "604800"))  # 7 days
+    COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() in {"true", "1", "yes"}
+    COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "Lax")
+
+    # Two-Factor Authentication (RFC 6238 TOTP)
+    TOTP_ISSUER = os.getenv("TOTP_ISSUER", "CampusCall (BRACU)")
+    LOGIN_CHALLENGE_TTL_SECONDS = int(os.getenv("LOGIN_CHALLENGE_TTL_SECONDS", "300"))
 
     DATABASE_URL = os.getenv(
         "DATABASE_URL",

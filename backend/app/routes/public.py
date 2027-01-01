@@ -1,5 +1,6 @@
 from flask import Blueprint, jsonify, request
-from ..db import execute_returning, fetch_all, fetch_one
+from ..db import execute, execute_returning, fetch_all, fetch_one, get_conn
+from ..security.services.secure_storage import store_encrypted_fields
 from ..services.admin_service import list_categories, list_partners
 from ..services.reward_service import list_rewards
 from ..services.task_service import list_tasks
@@ -84,14 +85,27 @@ def submit_contact():
     subject = require_str(data, "subject", "Subject", min_len=3, max_len=180)
     message = require_str(data, "message", "Message", min_len=10, max_len=3000)
 
-    row = execute_returning(
-        """
-        INSERT INTO contact_messages (full_name, email, subject, message)
-        VALUES (%s, %s, %s, %s)
-        RETURNING id, created_at
-        """,
-        (full_name, email, subject, message),
-    )
+    with get_conn() as conn:
+        row = execute_returning(
+            """
+            INSERT INTO contact_messages (full_name, email, subject, message, is_encrypted)
+            VALUES ('[ENCRYPTED]', 'pending@encrypted.local', '[ENCRYPTED]', '[ENCRYPTED]', TRUE)
+            RETURNING id, created_at
+            """,
+            conn=conn,
+        )
+        execute(
+            "UPDATE contact_messages SET email = %s WHERE id = %s",
+            (f"enc_{row['id']}@encrypted.local", row["id"]),
+            conn=conn,
+        )
+        store_encrypted_fields(
+            "contact_messages",
+            row["id"],
+            {"full_name": full_name, "email": email, "subject": subject, "message": message},
+            metadata={"channel": "public_contact"},
+            conn=conn,
+        )
     return jsonify(
         {
             "id": row["id"],

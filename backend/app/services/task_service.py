@@ -1,8 +1,19 @@
+"""Task service integrated with ECIES-P256 + AES-256-GCM hybrid encryption,
+HMAC-SHA256 verification on retrieval, and strict server-side ownership RBAC.
+"""
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import psycopg
 
 from ..db import execute, execute_returning, fetch_all, fetch_one, get_conn
 from ..errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from ..security.services.access_control import enforce_ownership_or_staff
+from ..security.services.secure_storage import (
+    load_encrypted_fields,
+    load_encrypted_fields_batch,
+    store_encrypted_fields,
+)
 from ..validators import (
     optional_str,
     parse_bool,
@@ -57,6 +68,61 @@ def ensure_transition(current_status: str, target_status: str):
         )
 
 
+def hydrate_task_rows(rows: list[dict], actor_user_id: int | None = None, ip_address: str | None = None, include_private_ids: bool = False) -> list[dict]:
+    """Verify HMAC & decrypt sensitive task fields and participant display names in batch."""
+    if not rows:
+        return []
+    task_ids = [r["id"] for r in rows if r.get("is_encrypted")]
+    user_ids = set()
+    for r in rows:
+        if r.get("creator_id"):
+            user_ids.add(r["creator_id"])
+        if r.get("assignee_id"):
+            user_ids.add(r["assignee_id"])
+
+    task_enc = load_encrypted_fields_batch("tasks", task_ids, actor_user_id=actor_user_id, ip_address=ip_address)
+    user_enc = load_encrypted_fields_batch("users", list(user_ids), actor_user_id=actor_user_id, ip_address=ip_address)
+    sp_enc = (
+        load_encrypted_fields_batch("student_profiles", list(user_ids), actor_user_id=actor_user_id, ip_address=ip_address)
+        if include_private_ids
+        else {}
+    )
+
+    out = []
+    for r in rows:
+        item = dict(r)
+        if item.get("is_encrypted"):
+            tf = task_enc.get(str(item["id"]), {})
+            item["title"] = tf.get("title", "[Encrypted]")
+            item["description"] = tf.get("description", "[Encrypted]")
+            item["location_details"] = tf.get("location_details", "[Encrypted]")
+            item["rejection_reason"] = tf.get("rejection_reason")
+            item["flag_reason"] = tf.get("flag_reason")
+
+        cu = user_enc.get(str(item.get("creator_id")), {})
+        if cu.get("full_name"):
+            item["creator_name"] = cu["full_name"]
+        if include_private_ids:
+            cs = sp_enc.get(str(item.get("creator_id")), {})
+            if cs.get("student_id_number"):
+                item["creator_student_id"] = cs["student_id_number"]
+        else:
+            item["creator_student_id"] = None
+
+        if item.get("assignee_id"):
+            au = user_enc.get(str(item["assignee_id"]), {})
+            if au.get("full_name"):
+                item["assignee_name"] = au["full_name"]
+            if include_private_ids:
+                as_ = sp_enc.get(str(item["assignee_id"]), {})
+                if as_.get("student_id_number"):
+                    item["assignee_student_id"] = as_["student_id_number"]
+            else:
+                item["assignee_student_id"] = None
+        out.append(item)
+    return out
+
+
 def serialize_task(row: dict) -> dict:
     return {
         "id": row["id"],
@@ -75,6 +141,7 @@ def serialize_task(row: dict) -> dict:
         "is_flagged": bool(row.get("is_flagged")),
         "flag_reason": row.get("flag_reason"),
         "is_featured": bool(row.get("is_featured")),
+        "is_encrypted": bool(row.get("is_encrypted")),
         "approved_at": row["approved_at"].isoformat() if row.get("approved_at") else None,
         "completed_at": row["completed_at"].isoformat() if row.get("completed_at") else None,
         "cancelled_at": row["cancelled_at"].isoformat() if row.get("cancelled_at") else None,
@@ -146,6 +213,8 @@ def list_tasks(
     page_size: int,
     offset: int,
     public_only: bool = False,
+    actor_user_id: int | None = None,
+    include_private_ids: bool = False,
 ):
     conditions = []
     params = []
@@ -205,14 +274,6 @@ def list_tasks(
         conditions.append("ta.student_id = %s")
         params.append(int(filters["assignee_id"]))
 
-    search = (filters.get("search") or "").strip()
-    if search:
-        like = f"%{search}%"
-        conditions.append(
-            "(t.title ILIKE %s OR t.description ILIKE %s OR t.location_details ILIKE %s OR c.name ILIKE %s OR creator.full_name ILIKE %s)"
-        )
-        params.extend([like, like, like, like, like])
-
     where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
     sort_map = {
@@ -224,26 +285,41 @@ def list_tasks(
     }
     order_sql = sort_map.get(filters.get("sort") or "newest", "t.created_at DESC")
 
-    count_sql = f"""
-        SELECT COUNT(*) AS total
-        FROM tasks t
-        JOIN task_categories c ON c.id = t.category_id
-        JOIN users creator ON creator.id = t.creator_id
-        LEFT JOIN task_assignments ta ON ta.task_id = t.id AND ta.status IN ('active', 'submitted', 'completed')
-        {where_sql}
-    """
-    total_row = fetch_one(count_sql, tuple(params))
-    total = int(total_row["total"]) if total_row else 0
+    search = (filters.get("search") or "").strip().lower()
+    if search:
+        # Encrypted fields cannot be searched via SQL ILIKE — decrypt authorized candidates in memory!
+        rows = fetch_all(f"{TASK_BASE_SELECT} {where_sql} ORDER BY {order_sql} LIMIT 250", tuple(params))
+        hydrated = hydrate_task_rows(rows, actor_user_id=actor_user_id, include_private_ids=include_private_ids)
+        matched = [
+            r for r in hydrated
+            if search in (r.get("title") or "").lower()
+            or search in (r.get("description") or "").lower()
+            or search in (r.get("location_details") or "").lower()
+            or search in (r.get("category_name") or "").lower()
+            or search in (r.get("creator_name") or "").lower()
+        ]
+        total = len(matched)
+        page_rows = matched[offset : offset + page_size]
+    else:
+        total_row = fetch_one(
+            f"""
+            SELECT COUNT(*) AS total
+            FROM tasks t
+            JOIN task_categories c ON c.id = t.category_id
+            LEFT JOIN task_assignments ta ON ta.task_id = t.id AND ta.status IN ('active', 'submitted', 'completed')
+            {where_sql}
+            """,
+            tuple(params),
+        )
+        total = int(total_row["total"]) if total_row else 0
+        rows = fetch_all(
+            f"{TASK_BASE_SELECT} {where_sql} ORDER BY {order_sql} LIMIT %s OFFSET %s",
+            tuple(params) + (page_size, offset),
+        )
+        page_rows = hydrate_task_rows(rows, actor_user_id=actor_user_id, include_private_ids=include_private_ids)
 
-    data_sql = f"""
-        {TASK_BASE_SELECT}
-        {where_sql}
-        ORDER BY {order_sql}
-        LIMIT %s OFFSET %s
-    """
-    rows = fetch_all(data_sql, tuple(params) + (page_size, offset))
     return {
-        "items": [serialize_task(r) for r in rows],
+        "items": [serialize_task(r) for r in page_rows],
         "pagination": {
             "page": page,
             "page_size": page_size,
@@ -264,13 +340,15 @@ def get_task_detail(task_id: int, viewer: dict | None = None):
     is_creator = viewer_id == row["creator_id"]
     is_assignee = viewer_id == row.get("assignee_id")
 
-    # Non-open tasks are restricted to creator, assignee, or staff
+    # Enforce authorization strictly BEFORE decrypting task payload!
     if row["status"] != "open" and not (is_staff or is_creator or is_assignee):
         raise ForbiddenError("This task is not publicly visible.")
 
-    data = serialize_task(row)
+    hydrated = hydrate_task_rows(
+        [row], actor_user_id=viewer_id, include_private_ids=is_staff
+    )[0]
+    data = serialize_task(hydrated)
 
-    # Attach submissions if authorized
     if is_staff or is_creator or is_assignee:
         subs = fetch_all(
             """
@@ -283,25 +361,36 @@ def get_task_detail(task_id: int, viewer: dict | None = None):
             """,
             (task_id,),
         )
-        data["submissions"] = [
-            {
-                "id": s["id"],
-                "submission_notes": s["submission_notes"],
-                "evidence_url": s["evidence_url"],
-                "evidence_name": s["evidence_name"],
-                "evidence_mime": s["evidence_mime"],
-                "external_link": s["external_link"],
-                "status": s["status"],
-                "student_id": s["student_id"],
-                "student_name": s["student_name"],
-                "reviewed_by": s["reviewed_by"],
-                "reviewer_name": s["reviewer_name"],
-                "review_notes": s["review_notes"],
-                "reviewed_at": s["reviewed_at"].isoformat() if s["reviewed_at"] else None,
-                "submitted_at": s["submitted_at"].isoformat() if s["submitted_at"] else None,
-            }
-            for s in subs
-        ]
+        sub_ids = [s["id"] for s in subs if s.get("is_encrypted")]
+        sub_enc = load_encrypted_fields_batch("task_submissions", sub_ids, actor_user_id=viewer_id)
+        uid_set = set()
+        for s in subs:
+            uid_set.add(s["student_id"])
+            if s.get("reviewed_by"):
+                uid_set.add(s["reviewed_by"])
+        user_enc = load_encrypted_fields_batch("users", list(uid_set), actor_user_id=viewer_id)
+
+        data["submissions"] = []
+        for s in subs:
+            sf = sub_enc.get(str(s["id"]), {}) if s.get("is_encrypted") else {}
+            data["submissions"].append(
+                {
+                    "id": s["id"],
+                    "submission_notes": sf.get("submission_notes", s["submission_notes"]),
+                    "evidence_url": s["evidence_url"],
+                    "evidence_name": s["evidence_name"],
+                    "evidence_mime": s["evidence_mime"],
+                    "external_link": sf.get("external_link", s["external_link"]),
+                    "status": s["status"],
+                    "student_id": s["student_id"],
+                    "student_name": user_enc.get(str(s["student_id"]), {}).get("full_name", s["student_name"]),
+                    "reviewed_by": s["reviewed_by"],
+                    "reviewer_name": user_enc.get(str(s["reviewed_by"]), {}).get("full_name", s["reviewer_name"]) if s.get("reviewed_by") else None,
+                    "review_notes": sf.get("review_notes", s["review_notes"]),
+                    "reviewed_at": s["reviewed_at"].isoformat() if s["reviewed_at"] else None,
+                    "submitted_at": s["submitted_at"].isoformat() if s["submitted_at"] else None,
+                }
+            )
     else:
         data["submissions"] = []
 
@@ -316,22 +405,22 @@ def get_task_detail(task_id: int, viewer: dict | None = None):
             """,
             (task_id,),
         )
+        m_enc = load_encrypted_fields_batch("users", [m["moderator_id"] for m in mod_logs], actor_user_id=viewer_id)
         data["moderation_history"] = [
             {
                 "id": m["id"],
                 "action_type": m["action_type"],
                 "reason": m["reason"],
-                "moderator_name": m["moderator_name"],
+                "moderator_name": m_enc.get(str(m["moderator_id"]), {}).get("full_name", m["moderator_name"]),
                 "created_at": m["created_at"].isoformat(),
             }
             for m in mod_logs
         ]
 
-    # Whether current student already reported this task openly
     if viewer_id:
         existing_rep = fetch_one(
             """
-            SELECT id, status FROM task_reports
+            SELECT id FROM task_reports
             WHERE task_id = %s AND reporter_id = %s AND status IN ('open', 'investigating')
             """,
             (task_id, viewer_id),
@@ -356,10 +445,7 @@ def create_task(user: dict, data: dict, attachment: dict | None = None, ip_addre
     if deadline <= datetime.now(timezone.utc):
         raise ValidationError("Task deadline must be in the future.")
 
-    cat = fetch_one(
-        "SELECT * FROM task_categories WHERE id = %s AND is_active = TRUE",
-        (category_id,),
-    )
+    cat = fetch_one("SELECT * FROM task_categories WHERE id = %s AND is_active = TRUE", (category_id,))
     if not cat:
         raise ValidationError("Selected task category does not exist or is inactive.")
 
@@ -388,39 +474,37 @@ def create_task(user: dict, data: dict, attachment: dict | None = None, ip_addre
             INSERT INTO tasks (
                 creator_id, category_id, title, description, reward_points, deadline,
                 location_type, location_details, status, academic_integrity_declared,
-                attachment_url, attachment_name, attachment_mime
+                attachment_url, attachment_name, attachment_mime, is_encrypted
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending_approval', %s, %s, %s, %s)
+            VALUES (%s, %s, '[ENCRYPTED]', '[ENCRYPTED]', %s, %s, %s, '[ENCRYPTED]', 'pending_approval', %s, %s, %s, %s, TRUE)
             RETURNING id
             """,
             (
-                user["id"],
-                category_id,
-                title,
-                description,
-                reward_points,
-                deadline,
-                location_type,
-                location_details,
-                academic_integrity,
-                attachment_url,
-                attachment_name,
-                attachment_mime,
+                user["id"], category_id, reward_points, deadline,
+                location_type, academic_integrity,
+                attachment_url, attachment_name, attachment_mime,
             ),
             conn=conn,
         )
         task_id = row["id"]
 
-        execute(
-            "UPDATE student_profiles SET tasks_posted_count = tasks_posted_count + 1 WHERE user_id = %s",
-            (user["id"],),
+        if attachment and attachment.get("file_id"):
+            execute("UPDATE encrypted_files SET entity_id = %s WHERE file_id = %s", (task_id, attachment["file_id"]), conn=conn)
+
+        store_encrypted_fields(
+            "tasks",
+            task_id,
+            {"title": title, "description": description, "location_details": location_details},
+            metadata={"creator_id": user["id"], "category_id": category_id},
             conn=conn,
         )
+
+        execute("UPDATE student_profiles SET tasks_posted_count = tasks_posted_count + 1 WHERE user_id = %s", (user["id"],), conn=conn)
 
         create_notification(
             user["id"],
             "Task Submitted for Review",
-            f"Your task '{title}' has been submitted and is pending moderator approval.",
+            f"Your task '{title}' has been encrypted and submitted for moderator approval.",
             "task",
             f"/student/tasks/{task_id}",
             conn=conn,
@@ -428,7 +512,7 @@ def create_task(user: dict, data: dict, attachment: dict | None = None, ip_addre
         notify_roles(
             ["moderator", "superadmin"],
             "New Task Pending Approval",
-            f"{user['full_name']} submitted '{title}' ({reward_points} pts) for review.",
+            f"A new task ({reward_points} pts) was submitted for review.",
             "moderation",
             "/moderator/approvals",
             conn=conn,
@@ -439,7 +523,7 @@ def create_task(user: dict, data: dict, attachment: dict | None = None, ip_addre
             "task_created",
             "task",
             task_id,
-            f"{user['full_name']} created task '{title}' ({reward_points} pts).",
+            f"User #{user['id']} created encrypted task #{task_id} ({reward_points} pts).",
             {"category_id": category_id, "reward_points": reward_points},
             ip_address=ip_address,
             conn=conn,
@@ -453,21 +537,22 @@ def update_task(user: dict, task_id: int, data: dict, attachment: dict | None = 
         task = fetch_one("SELECT * FROM tasks WHERE id = %s FOR UPDATE", (task_id,), conn=conn)
         if not task:
             raise NotFoundError("Task not found.")
-        if task["creator_id"] != user["id"] and user["role"] not in {"moderator", "superadmin"}:
-            raise ForbiddenError("You can only edit your own tasks.")
+        enforce_ownership_or_staff(user, task["creator_id"], ip_address=ip_address, resource=f"tasks:{task_id}")
         if task["status"] not in {"pending_approval", "rejected"} and user["role"] == "student":
             raise ConflictError("Tasks can only be edited while Pending Approval or Rejected.")
 
-        title = optional_str(data, "title", 160) or task["title"]
+        cur_enc = load_encrypted_fields("tasks", task_id, actor_user_id=user["id"], ip_address=ip_address, conn=conn) if task.get("is_encrypted") else {}
+
+        title = optional_str(data, "title", 160) or cur_enc.get("title") or task["title"]
         if len(title) < 5:
             raise ValidationError("Task title must be at least 5 characters.")
-        description = optional_str(data, "description", 4000) or task["description"]
+        description = optional_str(data, "description", 4000) or cur_enc.get("description") or task["description"]
         if len(description) < 20:
             raise ValidationError("Description must be at least 20 characters.")
         location_type = data.get("location_type") or task["location_type"]
         if location_type not in {"campus", "online", "hybrid"}:
             raise ValidationError("Invalid location type.")
-        location_details = optional_str(data, "location_details", 200) or task["location_details"]
+        location_details = optional_str(data, "location_details", 200) or cur_enc.get("location_details") or task["location_details"]
         category_id = int(data["category_id"]) if data.get("category_id") else task["category_id"]
 
         cat = fetch_one("SELECT * FROM task_categories WHERE id = %s AND is_active = TRUE", (category_id,), conn=conn)
@@ -493,11 +578,11 @@ def update_task(user: dict, task_id: int, data: dict, attachment: dict | None = 
             raise ValidationError("Academic integrity declaration is required for academic tasks.")
 
         new_status = task["status"]
-        rejection_reason = task["rejection_reason"]
+        clear_rejection = False
         if task["status"] == "rejected" and user["role"] == "student" and parse_bool(data.get("resubmit"), True):
             ensure_transition("rejected", "pending_approval")
             new_status = "pending_approval"
-            rejection_reason = None
+            clear_rejection = True
 
         att_url = attachment["url"] if attachment else task["attachment_url"]
         att_name = attachment["name"] if attachment else task["attachment_name"]
@@ -506,36 +591,38 @@ def update_task(user: dict, task_id: int, data: dict, attachment: dict | None = 
         execute(
             """
             UPDATE tasks
-            SET title = %s, description = %s, category_id = %s, reward_points = %s,
-                deadline = %s, location_type = %s, location_details = %s,
-                academic_integrity_declared = %s, status = %s, rejection_reason = %s,
-                attachment_url = %s, attachment_name = %s, attachment_mime = %s
+            SET category_id = %s, reward_points = %s, deadline = %s,
+                location_type = %s, academic_integrity_declared = %s,
+                status = %s, rejection_reason = CASE WHEN %s THEN NULL ELSE rejection_reason END,
+                attachment_url = %s, attachment_name = %s, attachment_mime = %s,
+                is_encrypted = TRUE
             WHERE id = %s
             """,
             (
-                title, description, category_id, reward_points, deadline,
-                location_type, location_details, academic_integrity, new_status,
-                rejection_reason, att_url, att_name, att_mime, task_id,
+                category_id, reward_points, deadline, location_type, academic_integrity,
+                new_status, clear_rejection, att_url, att_name, att_mime, task_id,
             ),
             conn=conn,
         )
+        if attachment and attachment.get("file_id"):
+            execute("UPDATE encrypted_files SET entity_id = %s WHERE file_id = %s", (task_id, attachment["file_id"]), conn=conn)
+
+        fields_to_store = {"title": title, "description": description, "location_details": location_details}
+        if clear_rejection:
+            fields_to_store["rejection_reason"] = None
+        store_encrypted_fields("tasks", task_id, fields_to_store, metadata={"category_id": category_id}, conn=conn)
 
         log_activity(
-            user["id"],
-            user["role"],
-            "task_updated",
-            "task",
-            task_id,
-            f"{user['full_name']} updated task '{title}'.",
-            {"resubmitted": task["status"] == "rejected" and new_status == "pending_approval"},
-            ip_address=ip_address,
-            conn=conn,
+            user["id"], user["role"], "task_updated", "task", task_id,
+            f"User #{user['id']} updated encrypted task #{task_id}.",
+            {"resubmitted": clear_rejection},
+            ip_address=ip_address, conn=conn,
         )
-        if task["status"] == "rejected" and new_status == "pending_approval":
+        if clear_rejection:
             notify_roles(
                 ["moderator", "superadmin"],
                 "Task Resubmitted for Review",
-                f"{user['full_name']} updated and resubmitted '{title}' for approval.",
+                f"Task #{task_id} was updated and resubmitted for approval.",
                 "moderation",
                 "/moderator/approvals",
                 conn=conn,
@@ -550,32 +637,24 @@ def cancel_task(user: dict, task_id: int, reason: str = "", ip_address: str | No
         if not task:
             raise NotFoundError("Task not found.")
         is_staff = user["role"] in {"moderator", "superadmin"}
-        if task["creator_id"] != user["id"] and not is_staff:
-            raise ForbiddenError("You do not have permission to cancel this task.")
+        if not is_staff:
+            enforce_ownership_or_staff(user, task["creator_id"], ip_address=ip_address, resource=f"tasks:{task_id}")
         if user["role"] == "student" and task["status"] not in {"pending_approval", "rejected", "open"}:
             raise ConflictError("Students cannot cancel a task that is already in progress or completed.")
 
         ensure_transition(task["status"], "cancelled")
-        execute(
-            "UPDATE tasks SET status = 'cancelled', cancelled_at = NOW() WHERE id = %s",
-            (task_id,),
-            conn=conn,
-        )
+        execute("UPDATE tasks SET status = 'cancelled', cancelled_at = NOW() WHERE id = %s", (task_id,), conn=conn)
         active_assign = fetch_one(
             "SELECT id, student_id FROM task_assignments WHERE task_id = %s AND status IN ('active', 'submitted')",
             (task_id,),
             conn=conn,
         )
         if active_assign:
-            execute(
-                "UPDATE task_assignments SET status = 'cancelled', released_at = NOW() WHERE id = %s",
-                (active_assign["id"],),
-                conn=conn,
-            )
+            execute("UPDATE task_assignments SET status = 'cancelled', released_at = NOW() WHERE id = %s", (active_assign["id"],), conn=conn)
             create_notification(
                 active_assign["student_id"],
                 "Assigned Task Cancelled",
-                f"Task '{task['title']}' was cancelled." + (f" Reason: {reason}" if reason else ""),
+                f"Task #{task_id} was cancelled." + (f" Reason: {reason}" if reason else ""),
                 "task",
                 f"/student/tasks/{task_id}",
                 conn=conn,
@@ -592,21 +671,15 @@ def cancel_task(user: dict, task_id: int, reason: str = "", ip_address: str | No
             create_notification(
                 task["creator_id"],
                 "Task Removed by Moderator",
-                f"Your task '{task['title']}' was removed." + (f" Reason: {reason}" if reason else ""),
+                f"Your task #{task_id} was removed." + (f" Reason: {reason}" if reason else ""),
                 "moderation",
                 f"/student/tasks/{task_id}",
                 conn=conn,
             )
         log_activity(
-            user["id"],
-            user["role"],
-            "task_cancelled",
-            "task",
-            task_id,
-            f"{user['full_name']} cancelled task '{task['title']}'.",
-            {"reason": reason},
-            ip_address=ip_address,
-            conn=conn,
+            user["id"], user["role"], "task_cancelled", "task", task_id,
+            f"User #{user['id']} cancelled task #{task_id}.",
+            {"reason": reason}, ip_address=ip_address, conn=conn,
         )
     return get_task_detail(task_id, viewer=user)
 
@@ -619,7 +692,6 @@ def accept_task(user: dict, task_id: int, ip_address: str | None = None):
 
     try:
         with get_conn() as conn:
-            # Lock the task row to prevent race conditions during concurrent accepts
             task = fetch_one("SELECT * FROM tasks WHERE id = %s FOR UPDATE", (task_id,), conn=conn)
             if not task:
                 raise NotFoundError("Task not found.")
@@ -633,22 +705,15 @@ def accept_task(user: dict, task_id: int, ip_address: str | None = None):
                 raise ConflictError("This task's deadline has already passed.")
 
             active_count = fetch_one(
-                """
-                SELECT COUNT(*) AS cnt FROM task_assignments
-                WHERE student_id = %s AND status IN ('active', 'submitted')
-                """,
+                "SELECT COUNT(*) AS cnt FROM task_assignments WHERE student_id = %s AND status IN ('active', 'submitted')",
                 (user["id"],),
                 conn=conn,
             )["cnt"]
             if int(active_count) >= max_active:
                 raise ConflictError(f"You can hold at most {max_active} active tasks at a time.")
 
-            # Double-check active assignment exists under lock
             existing = fetch_one(
-                """
-                SELECT id FROM task_assignments
-                WHERE task_id = %s AND status IN ('active', 'submitted', 'completed')
-                """,
+                "SELECT id FROM task_assignments WHERE task_id = %s AND status IN ('active', 'submitted', 'completed')",
                 (task_id,),
                 conn=conn,
             )
@@ -656,18 +721,13 @@ def accept_task(user: dict, task_id: int, ip_address: str | None = None):
                 raise ConflictError("This task has already been accepted by another student.")
 
             ensure_transition("open", "in_progress")
-
-            execute(
-                "INSERT INTO task_assignments (task_id, student_id, status) VALUES (%s, %s, 'active')",
-                (task_id, user["id"]),
-                conn=conn,
-            )
+            execute("INSERT INTO task_assignments (task_id, student_id, status) VALUES (%s, %s, 'active')", (task_id, user["id"]), conn=conn)
             execute("UPDATE tasks SET status = 'in_progress' WHERE id = %s", (task_id,), conn=conn)
 
             create_notification(
                 task["creator_id"],
                 "Task Accepted!",
-                f"{user['full_name']} accepted your task '{task['title']}' and it is now In Progress.",
+                f"{user['full_name']} accepted your task #{task_id} and it is now In Progress.",
                 "task",
                 f"/student/tasks/{task_id}",
                 conn=conn,
@@ -675,20 +735,15 @@ def accept_task(user: dict, task_id: int, ip_address: str | None = None):
             create_notification(
                 user["id"],
                 "Task Added to Your Active List",
-                f"You accepted '{task['title']}' ({task['reward_points']} pts). Submit proof once finished.",
+                f"You accepted task #{task_id} ({task['reward_points']} pts). Submit proof once finished.",
                 "task",
                 f"/student/tasks/{task_id}/submit",
                 conn=conn,
             )
             log_activity(
-                user["id"],
-                user["role"],
-                "task_accepted",
-                "task",
-                task_id,
-                f"{user['full_name']} accepted task '{task['title']}'.",
-                ip_address=ip_address,
-                conn=conn,
+                user["id"], user["role"], "task_accepted", "task", task_id,
+                f"Student #{user['id']} accepted task #{task_id}.",
+                ip_address=ip_address, conn=conn,
             )
     except psycopg.errors.UniqueViolation:
         raise ConflictError("This task has already been accepted by another student.")
@@ -702,11 +757,7 @@ def release_task(user: dict, task_id: int, ip_address: str | None = None):
         if not task:
             raise NotFoundError("Task not found.")
         assignment = fetch_one(
-            """
-            SELECT * FROM task_assignments
-            WHERE task_id = %s AND student_id = %s AND status = 'active'
-            FOR UPDATE
-            """,
+            "SELECT * FROM task_assignments WHERE task_id = %s AND student_id = %s AND status = 'active' FOR UPDATE",
             (task_id, user["id"]),
             conn=conn,
         )
@@ -714,30 +765,21 @@ def release_task(user: dict, task_id: int, ip_address: str | None = None):
             raise ForbiddenError("You do not have an active assignment for this task.")
 
         ensure_transition(task["status"], "open")
-        execute(
-            "UPDATE task_assignments SET status = 'released', released_at = NOW() WHERE id = %s",
-            (assignment["id"],),
-            conn=conn,
-        )
+        execute("UPDATE task_assignments SET status = 'released', released_at = NOW() WHERE id = %s", (assignment["id"],), conn=conn)
         execute("UPDATE tasks SET status = 'open' WHERE id = %s", (task_id,), conn=conn)
 
         create_notification(
             task["creator_id"],
             "Task Released Back to Marketplace",
-            f"{user['full_name']} released '{task['title']}'. It is now Open again for other students.",
+            f"Task #{task_id} was released and is Open again for other students.",
             "task",
             f"/student/tasks/{task_id}",
             conn=conn,
         )
         log_activity(
-            user["id"],
-            user["role"],
-            "task_released",
-            "task",
-            task_id,
-            f"{user['full_name']} released task '{task['title']}' back to Open.",
-            ip_address=ip_address,
-            conn=conn,
+            user["id"], user["role"], "task_released", "task", task_id,
+            f"Student #{user['id']} released task #{task_id} back to Open.",
+            ip_address=ip_address, conn=conn,
         )
     return get_task_detail(task_id, viewer=user)
 
@@ -762,11 +804,7 @@ def submit_completion(
             )
 
         assignment = fetch_one(
-            """
-            SELECT * FROM task_assignments
-            WHERE task_id = %s AND student_id = %s AND status = 'active'
-            FOR UPDATE
-            """,
+            "SELECT * FROM task_assignments WHERE task_id = %s AND student_id = %s AND status = 'active' FOR UPDATE",
             (task_id, user["id"]),
             conn=conn,
         )
@@ -779,21 +817,31 @@ def submit_completion(
             """
             INSERT INTO task_submissions (
                 task_id, assignment_id, student_id, submission_notes,
-                evidence_url, evidence_name, evidence_mime, external_link, status
+                evidence_url, evidence_name, evidence_mime, external_link, status, is_encrypted
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+            VALUES (%s, %s, %s, '[ENCRYPTED]', %s, %s, %s, NULL, 'pending', TRUE)
             RETURNING id
             """,
             (
-                task_id,
-                assignment["id"],
-                user["id"],
-                submission_notes,
+                task_id, assignment["id"], user["id"],
                 evidence_file["url"] if evidence_file else None,
                 evidence_file["name"] if evidence_file else None,
                 evidence_file["mime"] if evidence_file else None,
-                external_link,
             ),
+            conn=conn,
+        )
+
+        if evidence_file and evidence_file.get("file_id"):
+            execute("UPDATE encrypted_files SET entity_id = %s WHERE file_id = %s", (task_id, evidence_file["file_id"]), conn=conn)
+
+        sub_fields = {"submission_notes": submission_notes}
+        if external_link:
+            sub_fields["external_link"] = external_link
+        store_encrypted_fields(
+            "task_submissions",
+            sub["id"],
+            sub_fields,
+            metadata={"task_id": task_id, "student_id": user["id"]},
             conn=conn,
         )
 
@@ -803,7 +851,7 @@ def submit_completion(
         create_notification(
             task["creator_id"],
             "Completion Proof Submitted",
-            f"{user['full_name']} submitted proof for '{task['title']}'. A moderator will verify it shortly.",
+            f"Completion proof was submitted for task #{task_id}. A moderator will verify it shortly.",
             "task",
             f"/student/tasks/{task_id}",
             conn=conn,
@@ -811,21 +859,15 @@ def submit_completion(
         notify_roles(
             ["moderator", "superadmin"],
             "Task Completion Pending Verification",
-            f"{user['full_name']} submitted proof for '{task['title']}' ({task['reward_points']} pts).",
+            f"Student #{user['id']} submitted encrypted proof for task #{task_id} ({task['reward_points']} pts).",
             "moderation",
             "/moderator/verifications",
             conn=conn,
         )
         log_activity(
-            user["id"],
-            user["role"],
-            "submission_created",
-            "submission",
-            sub["id"],
-            f"{user['full_name']} submitted completion proof for task '{task['title']}'.",
-            {"task_id": task_id},
-            ip_address=ip_address,
-            conn=conn,
+            user["id"], user["role"], "submission_created", "submission", sub["id"],
+            f"Student #{user['id']} submitted encrypted completion proof for task #{task_id}.",
+            {"task_id": task_id}, ip_address=ip_address, conn=conn,
         )
 
     return get_task_detail(task_id, viewer=user)
@@ -837,17 +879,14 @@ def report_task(user: dict, task_id: int, data: dict, ip_address: str | None = N
 
     try:
         with get_conn() as conn:
-            task = fetch_one("SELECT id, title, creator_id, status FROM tasks WHERE id = %s", (task_id,), conn=conn)
+            task = fetch_one("SELECT id, creator_id, status FROM tasks WHERE id = %s", (task_id,), conn=conn)
             if not task:
                 raise NotFoundError("Task not found.")
             if task["creator_id"] == user["id"]:
                 raise ValidationError("You cannot report your own task.")
 
             existing = fetch_one(
-                """
-                SELECT id FROM task_reports
-                WHERE task_id = %s AND reporter_id = %s AND status IN ('open', 'investigating')
-                """,
+                "SELECT id FROM task_reports WHERE task_id = %s AND reporter_id = %s AND status IN ('open', 'investigating')",
                 (task_id, user["id"]),
                 conn=conn,
             )
@@ -863,25 +902,18 @@ def report_task(user: dict, task_id: int, data: dict, ip_address: str | None = N
                 (task_id, user["id"], reason_category, description),
                 conn=conn,
             )
-
             notify_roles(
                 ["moderator", "superadmin"],
                 "Task Reported",
-                f"{user['full_name']} reported '{task['title']}' for {reason_category.replace('_', ' ')}.",
+                f"Task #{task_id} was reported for {reason_category.replace('_', ' ')}.",
                 "report",
                 "/moderator/reports",
                 conn=conn,
             )
             log_activity(
-                user["id"],
-                user["role"],
-                "task_reported",
-                "report",
-                rep["id"],
-                f"{user['full_name']} reported task '{task['title']}' ({reason_category}).",
-                {"task_id": task_id},
-                ip_address=ip_address,
-                conn=conn,
+                user["id"], user["role"], "task_reported", "report", rep["id"],
+                f"Student #{user['id']} reported task #{task_id} ({reason_category}).",
+                {"task_id": task_id}, ip_address=ip_address, conn=conn,
             )
     except psycopg.errors.UniqueViolation:
         raise ConflictError("You already have an open report for this task.")

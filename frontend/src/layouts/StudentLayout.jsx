@@ -11,6 +11,7 @@ import {
   Coins,
   Bell,
   Settings,
+  ShieldCheck,
   LogOut,
   Menu,
   X,
@@ -31,6 +32,7 @@ const LINKS = [
   { to: '/student/rewards/my', label: 'My Redemptions', icon: Ticket },
   { to: '/student/points', label: 'Points History', icon: Coins },
   { to: '/student/notifications', label: 'Notifications', icon: Bell, badge: true },
+  { to: '/student/security', label: 'Security & 2FA', icon: ShieldCheck },
   { to: '/student/profile', label: 'Profile Settings', icon: Settings },
 ];
 

@@ -1,21 +1,12 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
-const TOKEN_KEY = 'campuscall_auth_token';
 
-export function getStoredToken() {
-  try {
-    return localStorage.getItem(TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-export function setStoredToken(token) {
-  try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // ignore storage errors
-  }
+// No authentication tokens are EVER stored in localStorage.
+// Access & refresh tokens reside strictly in HttpOnly cookies set by the backend.
+function getCookie(name) {
+  if (typeof document === 'undefined') return null;
+  const escaped = name.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+  const match = document.cookie.match(new RegExp(`(?:^|; )${escaped}=([^;]*)`));
+  return match ? decodeURIComponent(match[1]) : null;
 }
 
 export function buildQuery(params = {}) {
@@ -38,22 +29,54 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiRequest(path, { method = 'GET', body, params, isFormData = false } = {}) {
+let refreshPromise = null;
+
+async function attemptRefresh() {
+  if (!refreshPromise) {
+    refreshPromise = fetch(`${API_BASE}/auth/refresh`, {
+      method: 'POST',
+      credentials: 'include',
+    })
+      .then((res) => res.ok)
+      .catch(() => false)
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+  return refreshPromise;
+}
+
+export async function apiRequest(
+  path,
+  { method = 'GET', body, params, isFormData = false, _retried = false } = {}
+) {
   const url = `${API_BASE}${path}${buildQuery(params)}`;
   const headers = {};
-  const token = getStoredToken();
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
   if (!isFormData && body !== undefined) {
     headers['Content-Type'] = 'application/json';
+  }
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase())) {
+    const csrf = getCookie('cc_csrf_token');
+    if (csrf) {
+      headers['X-CSRF-Token'] = csrf;
+    }
   }
 
   const res = await fetch(url, {
     method,
     headers,
+    credentials: 'include',
     body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body),
   });
+
+  // Transparently rotate expired short-lived access token via HttpOnly refresh cookie
+  const skipRefreshPaths = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout', '/auth/login/verify-2fa'];
+  if (res.status === 401 && !_retried && !skipRefreshPaths.some((p) => path.startsWith(p))) {
+    const refreshed = await attemptRefresh();
+    if (refreshed) {
+      return apiRequest(path, { method, body, params, isFormData, _retried: true });
+    }
+  }
 
   const isJson = (res.headers.get('content-type') || '').includes('application/json');
   const data = isJson ? await res.json() : null;

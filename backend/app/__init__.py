@@ -17,20 +17,23 @@ def create_app(config_class=Config) -> Flask:
         app,
         resources={r"/api/*": {"origins": app.config["CORS_ORIGINS"]}},
         supports_credentials=True,
+        allow_headers=["Content-Type", "Authorization", "X-CSRF-Token"],
     )
 
     init_pool(app.config["DATABASE_URL"])
     register_error_handlers(app)
 
     from .routes.admin import admin_bp
-    from .routes.auth import auth_bp
     from .routes.moderation import moderation_bp
     from .routes.public import public_bp
     from .routes.rewards import rewards_bp
     from .routes.tasks import tasks_bp
     from .routes.users import users_bp
+    from .security.routes.authentication_routes import auth_bp
+    from .security.routes.security_routes import security_bp
 
     app.register_blueprint(auth_bp)
+    app.register_blueprint(security_bp)
     app.register_blueprint(public_bp)
     app.register_blueprint(users_bp)
     app.register_blueprint(tasks_bp)
@@ -48,7 +51,13 @@ def create_app(config_class=Config) -> Flask:
 
     @app.get("/api/uploads/<subdir>/<filename>")
     def serve_upload(subdir: str, filename: str):
-        if subdir not in {"tasks", "submissions", "rewards", "avatars"}:
+        # Sensitive task & submission attachments MUST be served via authenticated /api/security/files/<file_id>
+        if subdir in {"tasks", "submissions"}:
+            return (
+                jsonify({"error": "Direct public access to protected attachments is disabled. Use authenticated download."}),
+                403,
+            )
+        if subdir not in {"rewards", "avatars"}:
             return jsonify({"error": "Invalid upload folder."}), 404
         target_dir = Path(app.config["UPLOAD_FOLDER"]) / subdir
         return send_from_directory(str(target_dir), filename)

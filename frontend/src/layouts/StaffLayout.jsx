@@ -15,6 +15,7 @@ import {
   Coins,
   Activity,
   Settings,
+  ShieldCheck,
   LogOut,
   Menu,
   X,
@@ -31,6 +32,7 @@ const MODERATOR_LINKS = [
   { to: '/moderator/reports', label: 'Reported Tasks', icon: Flag },
   { to: '/moderator/tasks', label: 'Task Management', icon: ClipboardList },
   { to: '/moderator/history', label: 'Moderation History', icon: History },
+  { to: '/moderator/security', label: 'Security & 2FA', icon: ShieldCheck },
 ];
 
 const ADMIN_LINKS = [
@@ -42,6 +44,8 @@ const ADMIN_LINKS = [
   { to: '/admin/partners', label: 'Business Partners', icon: Store },
   { to: '/admin/rewards', label: 'Rewards Management', icon: Gift },
   { to: '/admin/points', label: 'Points Management', icon: Coins },
+  { to: '/admin/security', label: 'Security & Crypto', icon: ShieldCheck },
+  { to: '/admin/security-settings', label: 'My 2FA & Sessions', icon: Shield },
   { to: '/admin/activity-logs', label: 'Activity Logs', icon: Activity },
   { to: '/admin/settings', label: 'Platform Settings', icon: Settings },
 ];

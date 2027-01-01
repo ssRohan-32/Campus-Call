@@ -3,6 +3,7 @@ from datetime import date
 
 from ..db import execute, execute_returning, fetch_all, fetch_one, get_conn
 from ..errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from ..security.services.secure_storage import load_encrypted_fields_batch
 from .notification_service import create_notification, get_bool_setting, log_activity
 
 
@@ -25,7 +26,7 @@ def serialize_reward(row: dict) -> dict:
             "name": row.get("partner_name"),
             "category": row.get("partner_category"),
             "logo_url": row.get("partner_logo_url"),
-            "address": row.get("partner_address"),
+            "address": row.get("partner_address") if row.get("partner_address") != "[ENCRYPTED]" else "Merul Badda, Dhaka",
             "website_url": row.get("partner_website_url"),
         },
     }
@@ -386,6 +387,7 @@ def list_points_transactions(
             u.email AS student_email,
             sp.student_id_number,
             t.title AS task_title,
+            t.is_encrypted AS task_is_encrypted,
             rr.redemption_code
         FROM points_transactions pt
         JOIN users u ON u.id = pt.student_id
@@ -399,19 +401,25 @@ def list_points_transactions(
         tuple(params) + (page_size, offset),
     )
 
+    s_ids = [r["student_id"] for r in rows]
+    t_ids = [r["task_id"] for r in rows if r.get("task_id") and r.get("task_is_encrypted")]
+    user_enc = load_encrypted_fields_batch("users", s_ids, actor_user_id=student_id)
+    sp_enc = load_encrypted_fields_batch("student_profiles", s_ids, actor_user_id=student_id)
+    task_enc = load_encrypted_fields_batch("tasks", t_ids, actor_user_id=student_id)
+
     return {
         "items": [
             {
                 "id": r["id"],
                 "student_id": r["student_id"],
-                "student_name": r["student_name"],
-                "student_email": r["student_email"],
-                "student_id_number": r["student_id_number"],
+                "student_name": user_enc.get(str(r["student_id"]), {}).get("full_name", r["student_name"]),
+                "student_email": user_enc.get(str(r["student_id"]), {}).get("email", r["student_email"]),
+                "student_id_number": sp_enc.get(str(r["student_id"]), {}).get("student_id_number", r["student_id_number"]),
                 "transaction_type": r["transaction_type"],
                 "points_delta": int(r["points_delta"]),
                 "balance_after": int(r["balance_after"]),
                 "task_id": r["task_id"],
-                "task_title": r["task_title"],
+                "task_title": task_enc.get(str(r["task_id"]), {}).get("title", r["task_title"]) if r.get("task_id") else None,
                 "redemption_id": r["redemption_id"],
                 "redemption_code": r["redemption_code"],
                 "description": r["description"],

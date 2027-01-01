@@ -1,5 +1,6 @@
 from flask import Blueprint, current_app, g, jsonify, request
 from ..auth import get_optional_user, require_auth, require_roles
+from ..security.services.secure_storage import save_encrypted_upload
 from ..services.task_service import (
     accept_task,
     cancel_task,
@@ -11,7 +12,7 @@ from ..services.task_service import (
     submit_completion,
     update_task,
 )
-from ..validators import parse_pagination, save_uploaded_file
+from ..validators import parse_pagination
 
 tasks_bp = Blueprint("tasks", __name__, url_prefix="/api/tasks")
 
@@ -22,12 +23,14 @@ def _extract_payload_and_file(file_field: str, subdir: str):
         file_obj = request.files.get(file_field)
         saved = None
         if file_obj and file_obj.filename:
-            saved = save_uploaded_file(
+            saved = save_encrypted_upload(
                 file_obj,
                 current_app.config["UPLOAD_FOLDER"],
                 subdir,
                 current_app.config["ALLOWED_UPLOAD_EXTENSIONS"],
                 current_app.config["MAX_UPLOAD_MB"],
+                owner_id=g.current_user["id"],
+                entity_type="tasks",
             )
         return data, saved
     return request.get_json(silent=True) or {}, None

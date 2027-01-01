@@ -1,81 +1,58 @@
-from datetime import datetime, timedelta, timezone
-from functools import wraps
+"""Authentication & authorization decorators powered by custom ECDSA-P256 sessions,
+database session revocation checks, CSRF protection, role HMAC verification, and
+post-authorization decryption of user identity fields.
+"""
+from __future__ import annotations
 
-import bcrypt
-import jwt
-from flask import current_app, g, request
+from functools import wraps
+from flask import g, request
 
 from .db import fetch_one
 from .errors import ForbiddenError, UnauthorizedError
+from .security.authentication.session_manager import extract_access_token, validate_active_session
+from .security.services.access_control import assert_role_integrity, enforce_roles
+from .security.services.secure_storage import load_encrypted_fields
 
 
-def hash_password(plain_password: str) -> str:
-    salt = bcrypt.gensalt(rounds=10)
-    return bcrypt.hashpw(plain_password.encode("utf-8"), salt).decode("utf-8")
+def _decrypt_user_row(row: dict, actor_user_id: int | None = None, ip_address: str | None = None) -> dict:
+    user = dict(row)
+    if user.get("is_encrypted"):
+        enc_u = load_encrypted_fields("users", user["id"], actor_user_id=actor_user_id, ip_address=ip_address)
+        user["full_name"] = enc_u.get("full_name", "[Unavailable]")
+        user["username"] = enc_u.get("username", "")
+        user["email"] = enc_u.get("email", "")
+        user["phone"] = enc_u.get("phone")
+    else:
+        user["username"] = user.get("username") or (user.get("email", "").split("@")[0])
+
+    if user.get("role") == "student" and user.get("sp_is_encrypted"):
+        enc_sp = load_encrypted_fields("student_profiles", user["id"], actor_user_id=actor_user_id, ip_address=ip_address)
+        user["student_id_number"] = enc_sp.get("student_id_number", "")
+        user["bio"] = enc_sp.get("bio", "")
+    return user
 
 
-def verify_password(plain_password: str, password_hash: str) -> bool:
-    if not plain_password or not password_hash:
-        return False
-    try:
-        return bcrypt.checkpw(
-            plain_password.encode("utf-8"), password_hash.encode("utf-8")
-        )
-    except ValueError:
-        return False
-
-
-def create_access_token(user_id: int, role: str, email: str) -> str:
-    hours = current_app.config.get("JWT_EXPIRES_HOURS", 24)
-    now = datetime.now(timezone.utc)
-    payload = {
-        "sub": str(user_id),
-        "role": role,
-        "email": email,
-        "iat": int(now.timestamp()),
-        "exp": int((now + timedelta(hours=hours)).timestamp()),
-    }
-    return jwt.encode(payload, current_app.config["JWT_SECRET_KEY"], algorithm="HS256")
-
-
-def decode_access_token(token: str) -> dict:
-    try:
-        return jwt.decode(
-            token,
-            current_app.config["JWT_SECRET_KEY"],
-            algorithms=["HS256"],
-        )
-    except jwt.ExpiredSignatureError:
-        raise UnauthorizedError("Your session has expired. Please log in again.")
-    except jwt.InvalidTokenError:
-        raise UnauthorizedError("Invalid authentication token.")
-
-
-def _extract_token() -> str | None:
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        token = auth_header[7:].strip()
-        if token:
-            return token
-    cookie_token = request.cookies.get("campuscall_token")
-    if cookie_token:
-        return cookie_token
-    return None
-
-
-def load_user_by_id(user_id: int):
-    return fetch_one(
+def load_user_by_id(user_id: int, decrypt: bool = True, actor_user_id: int | None = None, ip_address: str | None = None):
+    row = fetch_one(
         """
         SELECT
             u.id,
             u.full_name,
+            u.username,
             u.email,
             u.status,
             u.phone,
             u.avatar_url,
+            u.is_encrypted,
             u.last_login_at,
             u.created_at,
             r.name AS role,
+            us.role_hmac,
+            us.role_hmac_key_version,
+            us.totp_enabled,
+            us.recovery_codes_remaining,
+            us.password_algo,
+            us.password_iterations,
             sp.student_id_number,
             sp.department,
             sp.program,
@@ -87,45 +64,71 @@ def load_user_by_id(user_id: int):
             sp.total_points_redeemed,
             sp.tasks_completed_count,
             sp.tasks_posted_count,
-            sp.academic_integrity_agreed
+            sp.academic_integrity_agreed,
+            sp.is_encrypted AS sp_is_encrypted
         FROM users u
         JOIN roles r ON r.id = u.role_id
+        LEFT JOIN user_security us ON us.user_id = u.id
         LEFT JOIN student_profiles sp ON sp.user_id = u.id
         WHERE u.id = %s
         """,
         (user_id,),
     )
+    if not row:
+        return None
+    if decrypt:
+        return _decrypt_user_row(row, actor_user_id=actor_user_id or user_id, ip_address=ip_address)
+    return dict(row)
+
+
+def _authenticate_request(check_csrf: bool = True):
+    token, from_cookie = extract_access_token()
+    if not token:
+        raise UnauthorizedError("Authentication required. Please log in.")
+    ctx = validate_active_session(token, check_csrf=check_csrf, from_cookie=from_cookie)
+    user_id = int(ctx["payload"]["sub"])
+
+    # Load raw row first and verify role HMAC integrity BEFORE decrypting sensitive PII!
+    raw_user = load_user_by_id(user_id, decrypt=False)
+    if not raw_user:
+        raise UnauthorizedError("Account no longer exists.")
+    if raw_user["status"] != "active":
+        raise ForbiddenError("Your account has been suspended. Please contact CampusCall support.")
+
+    assert_role_integrity(raw_user, ip_address=request.remote_addr)
+
+    # Authorization checks passed -> now decrypt sensitive user fields
+    user = _decrypt_user_row(raw_user, actor_user_id=user_id, ip_address=request.remote_addr)
+    g.current_user = user
+    g.current_session = ctx["session"]
+    g.current_token_header = ctx["header"]
+    g.current_token_payload = ctx["payload"]
+    return user
 
 
 def get_optional_user():
-    token = _extract_token()
+    token, from_cookie = extract_access_token()
     if not token:
         return None
     try:
-        payload = decode_access_token(token)
-        user = load_user_by_id(int(payload["sub"]))
-        if user and user["status"] == "active":
-            g.current_user = user
-            return user
+        ctx = validate_active_session(token, check_csrf=False, from_cookie=from_cookie)
+        user_id = int(ctx["payload"]["sub"])
+        raw_user = load_user_by_id(user_id, decrypt=False)
+        if not raw_user or raw_user["status"] != "active":
+            return None
+        assert_role_integrity(raw_user, ip_address=request.remote_addr)
+        user = _decrypt_user_row(raw_user, actor_user_id=user_id, ip_address=request.remote_addr)
+        g.current_user = user
+        g.current_session = ctx["session"]
+        return user
     except Exception:
         return None
-    return None
 
 
 def require_auth(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        token = _extract_token()
-        if not token:
-            raise UnauthorizedError("Authentication token is required.")
-        payload = decode_access_token(token)
-        user_id = int(payload["sub"])
-        user = load_user_by_id(user_id)
-        if not user:
-            raise UnauthorizedError("Account no longer exists.")
-        if user["status"] != "active":
-            raise ForbiddenError("Your account has been suspended. Please contact CampusCall support.")
-        g.current_user = user
+        _authenticate_request(check_csrf=True)
         return fn(*args, **kwargs)
 
     return wrapper
@@ -136,11 +139,7 @@ def require_roles(*allowed_roles: str):
         @wraps(fn)
         @require_auth
         def wrapper(*args, **kwargs):
-            user = g.current_user
-            if user["role"] not in allowed_roles:
-                raise ForbiddenError(
-                    f"Access denied. Required role: {', '.join(allowed_roles)}."
-                )
+            enforce_roles(g.current_user, allowed_roles, ip_address=request.remote_addr, resource=request.path)
             return fn(*args, **kwargs)
 
         return wrapper

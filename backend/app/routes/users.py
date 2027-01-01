@@ -1,7 +1,11 @@
 from flask import Blueprint, g, jsonify, request
 from ..auth import require_auth, require_roles
 from ..db import fetch_all, fetch_one
-from ..services.notification_service import mark_notifications_read
+from ..services.notification_service import (
+    decrypt_activity_logs,
+    decrypt_notifications,
+    mark_notifications_read,
+)
 from ..services.reward_service import list_rewards
 from ..services.task_service import list_tasks
 from ..validators import parse_pagination
@@ -37,15 +41,18 @@ def student_dashboard():
         {"exclude_creator_id": user_id, "sort": "points_desc"}, 1, 4, 0, public_only=True
     )["items"]
     available_rewards = list_rewards({"in_stock": "true"}, 1, 4, 0, public_only=True)["items"]
-    recent_activities = fetch_all(
-        """
-        SELECT id, action, entity_type, entity_id, summary, created_at
-        FROM activity_logs
-        WHERE actor_id = %s
-        ORDER BY created_at DESC
-        LIMIT 8
-        """,
-        (user_id,),
+    recent_activities = decrypt_activity_logs(
+        fetch_all(
+            """
+            SELECT id, action, entity_type, entity_id, summary, is_encrypted, created_at
+            FROM activity_logs
+            WHERE actor_id = %s
+            ORDER BY created_at DESC
+            LIMIT 8
+            """,
+            (user_id,),
+        ),
+        actor_user_id=user_id,
     )
     recent_tx = fetch_all(
         """
@@ -104,15 +111,18 @@ def get_notifications():
         "SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = %s AND is_read = FALSE",
         (user_id,),
     )["cnt"]
-    rows = fetch_all(
-        f"""
-        SELECT id, title, message, type, link_url, is_read, created_at
-        FROM notifications
-        {where_sql}
-        ORDER BY created_at DESC
-        LIMIT %s OFFSET %s
-        """,
-        (user_id, page_size, offset),
+    rows = decrypt_notifications(
+        fetch_all(
+            f"""
+            SELECT id, title, message, type, link_url, is_read, is_encrypted, created_at
+            FROM notifications
+            {where_sql}
+            ORDER BY created_at DESC
+            LIMIT %s OFFSET %s
+            """,
+            (user_id, page_size, offset),
+        ),
+        actor_user_id=user_id,
     )
     return jsonify(
         {

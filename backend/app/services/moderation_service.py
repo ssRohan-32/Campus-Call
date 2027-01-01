@@ -1,15 +1,23 @@
+"""Moderation service with encrypted field handling, atomic point credits, and audit logs."""
+from __future__ import annotations
+
 import secrets
 import psycopg
 from psycopg.types.json import Jsonb
 
-from ..db import execute, execute_returning, fetch_all, fetch_one, get_conn
-from ..errors import ConflictError, NotFoundError, ValidationError
+from ..db import execute, fetch_all, fetch_one, get_conn
+from ..errors import NotFoundError
+from ..security.services.secure_storage import (
+    load_encrypted_fields,
+    load_encrypted_fields_batch,
+    store_encrypted_fields,
+)
 from ..validators import optional_str, require_enum, require_str
 from .notification_service import create_notification, log_activity
-from .task_service import ensure_transition, serialize_task, TASK_BASE_SELECT
+from .task_service import TASK_BASE_SELECT, ensure_transition, hydrate_task_rows, serialize_task
 
 
-def get_moderator_dashboard():
+def get_moderator_dashboard(actor_user_id: int | None = None):
     counts = fetch_one(
         """
         SELECT
@@ -24,12 +32,7 @@ def get_moderator_dashboard():
         """
     )
     status_breakdown = fetch_all(
-        """
-        SELECT status, COUNT(*)::int AS count
-        FROM tasks
-        GROUP BY status
-        ORDER BY count DESC
-        """
+        "SELECT status, COUNT(*)::int AS count FROM tasks GROUP BY status ORDER BY count DESC"
     )
     activity_series = fetch_all(
         """
@@ -40,9 +43,7 @@ def get_moderator_dashboard():
                 INTERVAL '1 day'
             )::date AS day
         )
-        SELECT
-            d.day::text AS date,
-            COUNT(ma.id)::int AS actions
+        SELECT d.day::text AS date, COUNT(ma.id)::int AS actions
         FROM days d
         LEFT JOIN moderation_actions ma ON ma.created_at::date = d.day
         GROUP BY d.day
@@ -51,7 +52,7 @@ def get_moderator_dashboard():
     )
     recent_actions = fetch_all(
         """
-        SELECT ma.*, u.full_name AS moderator_name, t.title AS task_title
+        SELECT ma.*, u.full_name AS moderator_name, t.title AS task_title, t.is_encrypted AS task_is_encrypted
         FROM moderation_actions ma
         JOIN users u ON u.id = ma.moderator_id
         LEFT JOIN tasks t ON t.id = ma.task_id
@@ -59,6 +60,11 @@ def get_moderator_dashboard():
         LIMIT 8
         """
     )
+    mod_enc = load_encrypted_fields_batch("users", [r["moderator_id"] for r in recent_actions], actor_user_id=actor_user_id)
+    task_enc = load_encrypted_fields_batch(
+        "tasks", [r["task_id"] for r in recent_actions if r.get("task_id") and r.get("task_is_encrypted")], actor_user_id=actor_user_id
+    )
+
     return {
         "counts": {k: int(v or 0) for k, v in counts.items()},
         "status_breakdown": status_breakdown,
@@ -70,9 +76,9 @@ def get_moderator_dashboard():
                 "target_type": r["target_type"],
                 "target_id": r["target_id"],
                 "task_id": r["task_id"],
-                "task_title": r["task_title"],
+                "task_title": task_enc.get(str(r["task_id"]), {}).get("title", r["task_title"]) if r.get("task_id") else None,
                 "reason": r["reason"],
-                "moderator_name": r["moderator_name"],
+                "moderator_name": mod_enc.get(str(r["moderator_id"]), {}).get("full_name", r["moderator_name"]),
                 "created_at": r["created_at"].isoformat(),
             }
             for r in recent_actions
@@ -96,122 +102,76 @@ def approve_task(moderator: dict, task_id: int, notes: str = "", ip_address: str
             (moderator["id"], task_id),
             conn=conn,
         )
+        store_encrypted_fields("tasks", task_id, {"rejection_reason": None}, conn=conn)
         execute(
             """
             INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason, metadata)
             VALUES (%s, 'task', %s, %s, 'approve_task', %s, %s)
             """,
-            (
-                moderator["id"],
-                task_id,
-                task_id,
-                notes or "Approved for publication on CampusCall marketplace.",
-                Jsonb({"previous_status": task["status"]}),
-            ),
+            (moderator["id"], task_id, task_id, notes or "Approved for publication.", Jsonb({"previous_status": task["status"]})),
             conn=conn,
         )
         create_notification(
             task["creator_id"],
             "Task Approved & Live!",
-            f"Your task '{task['title']}' has been approved and is now open to BRAC University students.",
+            f"Your task #{task_id} has been approved and is now open to BRAC University students.",
             "moderation",
             f"/student/tasks/{task_id}",
             conn=conn,
         )
         log_activity(
-            moderator["id"],
-            moderator["role"],
-            "task_approved",
-            "task",
-            task_id,
-            f"{moderator['full_name']} approved task '{task['title']}'.",
-            {"notes": notes},
-            ip_address=ip_address,
-            conn=conn,
+            moderator["id"], moderator["role"], "task_approved", "task", task_id,
+            f"Moderator #{moderator['id']} approved task #{task_id}.",
+            {"notes": notes}, ip_address=ip_address, conn=conn,
         )
 
     row = fetch_one(f"{TASK_BASE_SELECT} WHERE t.id = %s", (task_id,))
-    return serialize_task(row)
+    return serialize_task(hydrate_task_rows([row], actor_user_id=moderator["id"], include_private_ids=True)[0])
 
 
 def reject_task(moderator: dict, task_id: int, data: dict, ip_address: str | None = None):
     reason = require_str(data, "reason", "Rejection reason", min_len=5, max_len=1000)
-
     with get_conn() as conn:
         task = fetch_one("SELECT * FROM tasks WHERE id = %s FOR UPDATE", (task_id,), conn=conn)
         if not task:
             raise NotFoundError("Task not found.")
         ensure_transition(task["status"], "rejected")
 
-        execute(
-            """
-            UPDATE tasks
-            SET status = 'rejected', rejection_reason = %s
-            WHERE id = %s
-            """,
-            (reason, task_id),
-            conn=conn,
-        )
+        execute("UPDATE tasks SET status = 'rejected', rejection_reason = '[ENCRYPTED]' WHERE id = %s", (task_id,), conn=conn)
+        store_encrypted_fields("tasks", task_id, {"rejection_reason": reason}, conn=conn)
         execute(
             """
             INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason, metadata)
             VALUES (%s, 'task', %s, %s, 'reject_task', %s, %s)
             """,
-            (
-                moderator["id"],
-                task_id,
-                task_id,
-                reason,
-                Jsonb({"previous_status": task["status"]}),
-            ),
+            (moderator["id"], task_id, task_id, reason, Jsonb({"previous_status": task["status"]})),
             conn=conn,
         )
         create_notification(
             task["creator_id"],
             "Task Rejected",
-            f"Your task '{task['title']}' was not approved. Reason: {reason}",
+            f"Your task #{task_id} was not approved. Reason: {reason}",
             "moderation",
             f"/student/tasks/{task_id}",
             conn=conn,
         )
         log_activity(
-            moderator["id"],
-            moderator["role"],
-            "task_rejected",
-            "task",
-            task_id,
-            f"{moderator['full_name']} rejected task '{task['title']}'.",
-            {"reason": reason},
-            ip_address=ip_address,
-            conn=conn,
+            moderator["id"], moderator["role"], "task_rejected", "task", task_id,
+            f"Moderator #{moderator['id']} rejected task #{task_id}.",
+            {"reason": reason}, ip_address=ip_address, conn=conn,
         )
 
     row = fetch_one(f"{TASK_BASE_SELECT} WHERE t.id = %s", (task_id,))
-    return serialize_task(row)
+    return serialize_task(hydrate_task_rows([row], actor_user_id=moderator["id"], include_private_ids=True)[0])
 
 
-def list_submissions(status_filter: str | None, search: str, page: int, page_size: int, offset: int):
+def list_submissions(status_filter: str | None, search: str, page: int, page_size: int, offset: int, actor_user_id: int | None = None):
     conditions = []
     params = []
     if status_filter in {"pending", "approved", "rejected"}:
         conditions.append("ts.status = %s")
         params.append(status_filter)
-    if search:
-        like = f"%{search.strip()}%"
-        conditions.append("(t.title ILIKE %s OR s.full_name ILIKE %s OR ts.submission_notes ILIKE %s)")
-        params.extend([like, like, like])
     where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-
-    total = fetch_one(
-        f"""
-        SELECT COUNT(*) AS total
-        FROM task_submissions ts
-        JOIN tasks t ON t.id = ts.task_id
-        JOIN users s ON s.id = ts.student_id
-        {where_sql}
-        """,
-        tuple(params),
-    )["total"]
 
     rows = fetch_all(
         f"""
@@ -222,6 +182,7 @@ def list_submissions(status_filter: str | None, search: str, page: int, page_siz
             t.status AS task_status,
             t.description AS task_description,
             t.creator_id AS task_creator_id,
+            t.is_encrypted AS task_is_encrypted,
             creator.full_name AS creator_name,
             c.name AS category_name,
             s.full_name AS student_name,
@@ -237,64 +198,83 @@ def list_submissions(status_filter: str | None, search: str, page: int, page_siz
         LEFT JOIN student_profiles sp ON sp.user_id = s.id
         LEFT JOIN users rev ON rev.id = ts.reviewed_by
         {where_sql}
-        ORDER BY
-            CASE WHEN ts.status = 'pending' THEN 0 ELSE 1 END,
-            ts.submitted_at DESC
-        LIMIT %s OFFSET %s
+        ORDER BY CASE WHEN ts.status = 'pending' THEN 0 ELSE 1 END, ts.submitted_at DESC
+        LIMIT 200
         """,
-        tuple(params) + (page_size, offset),
+        tuple(params),
     )
 
-    items = [
-        {
+    sub_enc = load_encrypted_fields_batch("task_submissions", [r["id"] for r in rows if r.get("is_encrypted")], actor_user_id=actor_user_id)
+    task_enc = load_encrypted_fields_batch("tasks", [r["task_id"] for r in rows if r.get("task_is_encrypted")], actor_user_id=actor_user_id)
+    uid_set = set()
+    for r in rows:
+        uid_set.add(r["task_creator_id"])
+        uid_set.add(r["student_id"])
+        if r.get("reviewed_by"):
+            uid_set.add(r["reviewed_by"])
+    user_enc = load_encrypted_fields_batch("users", list(uid_set), actor_user_id=actor_user_id)
+    sp_enc = load_encrypted_fields_batch("student_profiles", [r["student_id"] for r in rows], actor_user_id=actor_user_id)
+
+    items = []
+    q = (search or "").strip().lower()
+    for r in rows:
+        sf = sub_enc.get(str(r["id"]), {}) if r.get("is_encrypted") else {}
+        tf = task_enc.get(str(r["task_id"]), {}) if r.get("task_is_encrypted") else {}
+        stu_u = user_enc.get(str(r["student_id"]), {})
+        stu_sp = sp_enc.get(str(r["student_id"]), {})
+        item = {
             "id": r["id"],
             "task_id": r["task_id"],
-            "task_title": r["task_title"],
-            "task_description": r["task_description"],
+            "task_title": tf.get("title", r["task_title"]),
+            "task_description": tf.get("description", r["task_description"]),
             "task_reward_points": r["task_reward_points"],
             "task_status": r["task_status"],
             "category_name": r["category_name"],
-            "creator_name": r["creator_name"],
+            "creator_name": user_enc.get(str(r["task_creator_id"]), {}).get("full_name", r["creator_name"]),
             "student": {
                 "id": r["student_id"],
-                "full_name": r["student_name"],
-                "email": r["student_email"],
-                "student_id_number": r["student_id_number"],
+                "full_name": stu_u.get("full_name", r["student_name"]),
+                "email": stu_u.get("email", r["student_email"]),
+                "student_id_number": stu_sp.get("student_id_number", r["student_id_number"]),
                 "department": r["student_department"],
             },
-            "submission_notes": r["submission_notes"],
+            "submission_notes": sf.get("submission_notes", r["submission_notes"]),
             "evidence_url": r["evidence_url"],
             "evidence_name": r["evidence_name"],
             "evidence_mime": r["evidence_mime"],
-            "external_link": r["external_link"],
+            "external_link": sf.get("external_link", r["external_link"]),
             "status": r["status"],
-            "review_notes": r["review_notes"],
-            "reviewer_name": r["reviewer_name"],
+            "review_notes": sf.get("review_notes", r["review_notes"]),
+            "reviewer_name": user_enc.get(str(r["reviewed_by"]), {}).get("full_name", r["reviewer_name"]) if r.get("reviewed_by") else None,
             "submitted_at": r["submitted_at"].isoformat(),
             "reviewed_at": r["reviewed_at"].isoformat() if r["reviewed_at"] else None,
         }
-        for r in rows
-    ]
+        if q and not (
+            q in item["task_title"].lower()
+            or q in item["student"]["full_name"].lower()
+            or q in item["submission_notes"].lower()
+        ):
+            continue
+        items.append(item)
+
+    total = len(items)
     return {
-        "items": items,
+        "items": items[offset : offset + page_size],
         "pagination": {
             "page": page,
             "page_size": page_size,
-            "total": int(total),
-            "total_pages": max(1, (int(total) + page_size - 1) // page_size),
+            "total": total,
+            "total_pages": max(1, (total + page_size - 1) // page_size),
         },
     }
 
 
 def verify_submission(moderator: dict, submission_id: int, notes: str = "", ip_address: str | None = None):
     """Atomically verify task completion and credit reward points exactly once."""
+    from ..errors import ConflictError
     try:
         with get_conn() as conn:
-            sub = fetch_one(
-                "SELECT * FROM task_submissions WHERE id = %s FOR UPDATE",
-                (submission_id,),
-                conn=conn,
-            )
+            sub = fetch_one("SELECT * FROM task_submissions WHERE id = %s FOR UPDATE", (submission_id,), conn=conn)
             if not sub:
                 raise NotFoundError("Submission not found.")
             if sub["status"] != "pending":
@@ -305,54 +285,35 @@ def verify_submission(moderator: dict, submission_id: int, notes: str = "", ip_a
                 raise NotFoundError("Associated task not found.")
             ensure_transition(task["status"], "completed")
 
-            # Guarantee idempotency before inserting reward ledger row
             existing_credit = fetch_one(
-                """
-                SELECT id FROM points_transactions
-                WHERE task_id = %s AND transaction_type = 'task_reward'
-                """,
+                "SELECT id FROM points_transactions WHERE task_id = %s AND transaction_type = 'task_reward'",
                 (task["id"],),
                 conn=conn,
             )
             if existing_credit:
                 raise ConflictError("Reward points have already been credited for this task.")
 
-            profile = fetch_one(
-                "SELECT * FROM student_profiles WHERE user_id = %s FOR UPDATE",
-                (sub["student_id"],),
-                conn=conn,
-            )
+            profile = fetch_one("SELECT * FROM student_profiles WHERE user_id = %s FOR UPDATE", (sub["student_id"],), conn=conn)
             if not profile:
                 raise NotFoundError("Completing student profile not found.")
 
             points_awarded = int(task["reward_points"])
             new_balance = int(profile["points_balance"]) + points_awarded
             new_lifetime = int(profile["lifetime_points_earned"]) + points_awarded
+            review_note = notes or "Completion verified."
 
             execute(
-                """
-                UPDATE task_submissions
-                SET status = 'approved', reviewed_by = %s, review_notes = %s, reviewed_at = NOW()
-                WHERE id = %s
-                """,
-                (moderator["id"], notes or "Completion verified.", submission_id),
+                "UPDATE task_submissions SET status = 'approved', reviewed_by = %s, review_notes = '[ENCRYPTED]', reviewed_at = NOW() WHERE id = %s",
+                (moderator["id"], submission_id),
                 conn=conn,
             )
-            execute(
-                "UPDATE task_assignments SET status = 'completed', completed_at = NOW() WHERE id = %s",
-                (sub["assignment_id"],),
-                conn=conn,
-            )
-            execute(
-                "UPDATE tasks SET status = 'completed', completed_at = NOW() WHERE id = %s",
-                (task["id"],),
-                conn=conn,
-            )
+            store_encrypted_fields("task_submissions", submission_id, {"review_notes": review_note}, conn=conn)
+            execute("UPDATE task_assignments SET status = 'completed', completed_at = NOW() WHERE id = %s", (sub["assignment_id"],), conn=conn)
+            execute("UPDATE tasks SET status = 'completed', completed_at = NOW() WHERE id = %s", (task["id"],), conn=conn)
             execute(
                 """
                 UPDATE student_profiles
-                SET points_balance = %s,
-                    lifetime_points_earned = %s,
+                SET points_balance = %s, lifetime_points_earned = %s,
                     tasks_completed_count = tasks_completed_count + 1
                 WHERE user_id = %s
                 """,
@@ -369,37 +330,21 @@ def verify_submission(moderator: dict, submission_id: int, notes: str = "", ip_a
                 )
                 VALUES (%s, 'task_reward', %s, %s, %s, %s, %s, %s)
                 """,
-                (
-                    sub["student_id"],
-                    points_awarded,
-                    new_balance,
-                    task["id"],
-                    f"Completed task: {task['title']}",
-                    ref_code,
-                    moderator["id"],
-                ),
+                (sub["student_id"], points_awarded, new_balance, task["id"], f"Completed task #{task['id']}", ref_code, moderator["id"]),
                 conn=conn,
             )
-
             execute(
                 """
                 INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason, metadata)
                 VALUES (%s, 'submission', %s, %s, 'verify_completion', %s, %s)
                 """,
-                (
-                    moderator["id"],
-                    submission_id,
-                    task["id"],
-                    notes or "Completion proof verified and reward points credited.",
-                    Jsonb({"points_awarded": points_awarded, "student_id": sub["student_id"], "reference_code": ref_code}),
-                ),
+                (moderator["id"], submission_id, task["id"], review_note, Jsonb({"points_awarded": points_awarded, "student_id": sub["student_id"], "reference_code": ref_code})),
                 conn=conn,
             )
-
             create_notification(
                 sub["student_id"],
                 f"+{points_awarded} Points Earned!",
-                f"Your completion of '{task['title']}' was verified. Your new balance is {new_balance} pts.",
+                f"Your completion of task #{task['id']} was verified. Your new balance is {new_balance} pts.",
                 "points",
                 "/student/points",
                 conn=conn,
@@ -407,23 +352,19 @@ def verify_submission(moderator: dict, submission_id: int, notes: str = "", ip_a
             create_notification(
                 task["creator_id"],
                 "Task Completed & Verified",
-                f"Your posted task '{task['title']}' has been completed and verified by a moderator.",
+                f"Your posted task #{task['id']} has been completed and verified by a moderator.",
                 "task",
                 f"/student/tasks/{task['id']}",
                 conn=conn,
             )
             log_activity(
-                moderator["id"],
-                moderator["role"],
-                "completion_verified",
-                "task",
-                task["id"],
-                f"{moderator['full_name']} verified completion of '{task['title']}' (+{points_awarded} pts).",
+                moderator["id"], moderator["role"], "completion_verified", "task", task["id"],
+                f"Moderator #{moderator['id']} verified completion of task #{task['id']} (+{points_awarded} pts).",
                 {"submission_id": submission_id, "student_id": sub["student_id"], "points_awarded": points_awarded},
-                ip_address=ip_address,
-                conn=conn,
+                ip_address=ip_address, conn=conn,
             )
     except psycopg.errors.UniqueViolation:
+        from ..errors import ConflictError
         raise ConflictError("Reward points have already been credited for this task.")
 
     return {
@@ -437,6 +378,7 @@ def verify_submission(moderator: dict, submission_id: int, notes: str = "", ip_a
 
 
 def reject_submission(moderator: dict, submission_id: int, data: dict, ip_address: str | None = None):
+    from ..errors import ConflictError
     notes = require_str(data, "review_notes", "Rejection explanation", min_len=5, max_len=1000)
 
     with get_conn() as conn:
@@ -445,24 +387,19 @@ def reject_submission(moderator: dict, submission_id: int, data: dict, ip_addres
             raise NotFoundError("Submission not found.")
         if sub["status"] != "pending":
             raise ConflictError(f"This submission has already been {sub['status']}.")
-
         task = fetch_one("SELECT * FROM tasks WHERE id = %s FOR UPDATE", (sub["task_id"],), conn=conn)
         if not task:
             raise NotFoundError("Task not found.")
         ensure_transition(task["status"], "in_progress")
 
         execute(
-            """
-            UPDATE task_submissions
-            SET status = 'rejected', reviewed_by = %s, review_notes = %s, reviewed_at = NOW()
-            WHERE id = %s
-            """,
-            (moderator["id"], notes, submission_id),
+            "UPDATE task_submissions SET status = 'rejected', reviewed_by = %s, review_notes = '[ENCRYPTED]', reviewed_at = NOW() WHERE id = %s",
+            (moderator["id"], submission_id),
             conn=conn,
         )
+        store_encrypted_fields("task_submissions", submission_id, {"review_notes": notes}, conn=conn)
         execute("UPDATE task_assignments SET status = 'active' WHERE id = %s", (sub["assignment_id"],), conn=conn)
         execute("UPDATE tasks SET status = 'in_progress' WHERE id = %s", (task["id"],), conn=conn)
-
         execute(
             """
             INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason)
@@ -474,21 +411,15 @@ def reject_submission(moderator: dict, submission_id: int, data: dict, ip_addres
         create_notification(
             sub["student_id"],
             "Completion Needs Revision",
-            f"Your proof for '{task['title']}' was not verified yet. Feedback: {notes}",
+            f"Your proof for task #{task['id']} was not verified yet. Feedback: {notes}",
             "moderation",
             f"/student/tasks/{task['id']}/submit",
             conn=conn,
         )
         log_activity(
-            moderator["id"],
-            moderator["role"],
-            "completion_rejected",
-            "submission",
-            submission_id,
-            f"{moderator['full_name']} returned submission for '{task['title']}' for revision.",
-            {"reason": notes},
-            ip_address=ip_address,
-            conn=conn,
+            moderator["id"], moderator["role"], "completion_rejected", "submission", submission_id,
+            f"Moderator #{moderator['id']} returned submission #{submission_id} for revision.",
+            {"reason": notes}, ip_address=ip_address, conn=conn,
         )
 
     return {"submission_id": submission_id, "task_id": task["id"], "status": "rejected", "review_notes": notes}
@@ -503,10 +434,11 @@ def flag_task(moderator: dict, task_id: int, data: dict, ip_address: str | None 
         if not task:
             raise NotFoundError("Task not found.")
         execute(
-            "UPDATE tasks SET is_flagged = %s, flag_reason = %s WHERE id = %s",
-            (is_flagged, reason if is_flagged else None, task_id),
+            "UPDATE tasks SET is_flagged = %s, flag_reason = CASE WHEN %s THEN '[ENCRYPTED]' ELSE NULL END WHERE id = %s",
+            (is_flagged, is_flagged, task_id),
             conn=conn,
         )
+        store_encrypted_fields("tasks", task_id, {"flag_reason": reason if is_flagged else None}, conn=conn)
         execute(
             """
             INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason)
@@ -516,54 +448,32 @@ def flag_task(moderator: dict, task_id: int, data: dict, ip_address: str | None 
             conn=conn,
         )
         log_activity(
-            moderator["id"],
-            moderator["role"],
-            "task_flagged" if is_flagged else "task_unflagged",
-            "task",
-            task_id,
-            f"{moderator['full_name']} {'flagged' if is_flagged else 'unflagged'} task '{task['title']}'.",
-            {"reason": reason},
-            ip_address=ip_address,
-            conn=conn,
+            moderator["id"], moderator["role"],
+            "task_flagged" if is_flagged else "task_unflagged", "task", task_id,
+            f"Moderator #{moderator['id']} {'flagged' if is_flagged else 'unflagged'} task #{task_id}.",
+            {"reason": reason}, ip_address=ip_address, conn=conn,
         )
     row = fetch_one(f"{TASK_BASE_SELECT} WHERE t.id = %s", (task_id,))
-    return serialize_task(row)
+    return serialize_task(hydrate_task_rows([row], actor_user_id=moderator["id"], include_private_ids=True)[0])
 
 
-def list_reports(status_filter: str | None, search: str, page: int, page_size: int, offset: int):
+def list_reports(status_filter: str | None, search: str, page: int, page_size: int, offset: int, actor_user_id: int | None = None):
     conditions = []
     params = []
     if status_filter in {"open", "investigating", "resolved", "dismissed"}:
         conditions.append("tr.status = %s")
         params.append(status_filter)
-    if search:
-        like = f"%{search.strip()}%"
-        conditions.append("(t.title ILIKE %s OR rep.full_name ILIKE %s OR tr.description ILIKE %s)")
-        params.extend([like, like, like])
     where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-
-    total = fetch_one(
-        f"""
-        SELECT COUNT(*) AS total
-        FROM task_reports tr
-        JOIN tasks t ON t.id = tr.task_id
-        JOIN users rep ON rep.id = tr.reporter_id
-        {where_sql}
-        """,
-        tuple(params),
-    )["total"]
 
     rows = fetch_all(
         f"""
         SELECT
             tr.*,
-            t.title AS task_title,
-            t.status AS task_status,
-            t.is_flagged AS task_is_flagged,
+            t.title AS task_title, t.status AS task_status, t.is_flagged AS task_is_flagged,
+            t.creator_id AS task_creator_id, t.is_encrypted AS task_is_encrypted,
             c.name AS category_name,
             creator.full_name AS creator_name,
-            rep.full_name AS reporter_name,
-            rep.email AS reporter_email,
+            rep.full_name AS reporter_name, rep.email AS reporter_email,
             handler.full_name AS handler_name
         FROM task_reports tr
         JOIN tasks t ON t.id = tr.task_id
@@ -572,42 +482,54 @@ def list_reports(status_filter: str | None, search: str, page: int, page_size: i
         JOIN users rep ON rep.id = tr.reporter_id
         LEFT JOIN users handler ON handler.id = tr.handled_by
         {where_sql}
-        ORDER BY
-            CASE WHEN tr.status IN ('open', 'investigating') THEN 0 ELSE 1 END,
-            tr.created_at DESC
-        LIMIT %s OFFSET %s
+        ORDER BY CASE WHEN tr.status IN ('open', 'investigating') THEN 0 ELSE 1 END, tr.created_at DESC
+        LIMIT 200
         """,
-        tuple(params) + (page_size, offset),
+        tuple(params),
     )
 
-    items = [
-        {
+    task_enc = load_encrypted_fields_batch("tasks", [r["task_id"] for r in rows if r.get("task_is_encrypted")], actor_user_id=actor_user_id)
+    uid_set = set()
+    for r in rows:
+        uid_set.add(r["task_creator_id"])
+        uid_set.add(r["reporter_id"])
+        if r.get("handled_by"):
+            uid_set.add(r["handled_by"])
+    user_enc = load_encrypted_fields_batch("users", list(uid_set), actor_user_id=actor_user_id)
+
+    q = (search or "").strip().lower()
+    items = []
+    for r in rows:
+        title = task_enc.get(str(r["task_id"]), {}).get("title", r["task_title"])
+        rep_u = user_enc.get(str(r["reporter_id"]), {})
+        item = {
             "id": r["id"],
             "task_id": r["task_id"],
-            "task_title": r["task_title"],
+            "task_title": title,
             "task_status": r["task_status"],
             "task_is_flagged": bool(r["task_is_flagged"]),
             "category_name": r["category_name"],
-            "creator_name": r["creator_name"],
-            "reporter_name": r["reporter_name"],
-            "reporter_email": r["reporter_email"],
+            "creator_name": user_enc.get(str(r["task_creator_id"]), {}).get("full_name", r["creator_name"]),
+            "reporter_name": rep_u.get("full_name", r["reporter_name"]),
+            "reporter_email": rep_u.get("email", r["reporter_email"]),
             "reason_category": r["reason_category"],
             "description": r["description"],
             "status": r["status"],
-            "handler_name": r["handler_name"],
+            "handler_name": user_enc.get(str(r["handled_by"]), {}).get("full_name", r["handler_name"]) if r.get("handled_by") else None,
             "resolution_notes": r["resolution_notes"],
             "resolved_at": r["resolved_at"].isoformat() if r["resolved_at"] else None,
             "created_at": r["created_at"].isoformat(),
         }
-        for r in rows
-    ]
+        if q and not (q in title.lower() or q in item["reporter_name"].lower() or q in item["description"].lower()):
+            continue
+        items.append(item)
+
+    total = len(items)
     return {
-        "items": items,
+        "items": items[offset : offset + page_size],
         "pagination": {
-            "page": page,
-            "page_size": page_size,
-            "total": int(total),
-            "total_pages": max(1, (int(total) + page_size - 1) // page_size),
+            "page": page, "page_size": page_size, "total": total,
+            "total_pages": max(1, (total + page_size - 1) // page_size),
         },
     }
 
@@ -626,11 +548,7 @@ def resolve_report(moderator: dict, report_id: int, data: dict, ip_address: str 
 
         resolved_at_sql = "NOW()" if status in {"resolved", "dismissed"} else "NULL"
         execute(
-            f"""
-            UPDATE task_reports
-            SET status = %s, handled_by = %s, resolution_notes = %s, resolved_at = {resolved_at_sql}
-            WHERE id = %s
-            """,
+            f"UPDATE task_reports SET status = %s, handled_by = %s, resolution_notes = %s, resolved_at = {resolved_at_sql} WHERE id = %s",
             (status, moderator["id"], resolution_notes, report_id),
             conn=conn,
         )
@@ -643,134 +561,76 @@ def resolve_report(moderator: dict, report_id: int, data: dict, ip_address: str 
                 conn=conn,
             )
             if active_assign:
-                execute(
-                    "UPDATE task_assignments SET status = 'cancelled', released_at = NOW() WHERE id = %s",
-                    (active_assign["id"],),
-                    conn=conn,
-                )
-                create_notification(
-                    active_assign["student_id"],
-                    "Assigned Task Removed",
-                    f"Task '{task['title']}' was removed following a moderation review.",
-                    "moderation",
-                    f"/student/tasks/{task['id']}",
-                    conn=conn,
-                )
-            create_notification(
-                task["creator_id"],
-                "Task Removed After Review",
-                f"Your task '{task['title']}' was removed following a report review. Notes: {resolution_notes}",
-                "moderation",
-                f"/student/tasks/{task['id']}",
-                conn=conn,
-            )
-            execute(
-                """
-                INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason)
-                VALUES (%s, 'task', %s, %s, 'remove_task', %s)
-                """,
-                (moderator["id"], task["id"], task["id"], resolution_notes),
-                conn=conn,
-            )
+                execute("UPDATE task_assignments SET status = 'cancelled', released_at = NOW() WHERE id = %s", (active_assign["id"],), conn=conn)
+                create_notification(active_assign["student_id"], "Assigned Task Removed", f"Task #{task['id']} was removed following a moderation review.", "moderation", f"/student/tasks/{task['id']}", conn=conn)
+            create_notification(task["creator_id"], "Task Removed After Review", f"Your task #{task['id']} was removed. Notes: {resolution_notes}", "moderation", f"/student/tasks/{task['id']}", conn=conn)
+            execute("INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason) VALUES (%s, 'task', %s, %s, 'remove_task', %s)", (moderator["id"], task["id"], task["id"], resolution_notes), conn=conn)
         elif task and flag_reported_task:
-            execute(
-                "UPDATE tasks SET is_flagged = TRUE, flag_reason = %s WHERE id = %s",
-                (resolution_notes, task["id"]),
-                conn=conn,
-            )
+            execute("UPDATE tasks SET is_flagged = TRUE, flag_reason = '[ENCRYPTED]' WHERE id = %s", (task["id"],), conn=conn)
+            store_encrypted_fields("tasks", task["id"], {"flag_reason": resolution_notes}, conn=conn)
 
         action_type = "resolve_report" if status == "resolved" else "dismiss_report"
         if status in {"resolved", "dismissed"}:
-            execute(
-                """
-                INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason)
-                VALUES (%s, 'report', %s, %s, %s, %s)
-                """,
-                (moderator["id"], report_id, report["task_id"], action_type, resolution_notes),
-                conn=conn,
-            )
-            create_notification(
-                report["reporter_id"],
-                f"Report {status.title()}",
-                f"Your report regarding '{task['title'] if task else 'a task'}' has been {status}. Notes: {resolution_notes}",
-                "report",
-                "/student/notifications",
-                conn=conn,
-            )
+            execute("INSERT INTO moderation_actions (moderator_id, target_type, target_id, task_id, action_type, reason) VALUES (%s, 'report', %s, %s, %s, %s)", (moderator["id"], report_id, report["task_id"], action_type, resolution_notes), conn=conn)
+            create_notification(report["reporter_id"], f"Report {status.title()}", f"Your report for task #{report['task_id']} has been {status}. Notes: {resolution_notes}", "report", "/student/notifications", conn=conn)
 
-        log_activity(
-            moderator["id"],
-            moderator["role"],
-            f"report_{status}",
-            "report",
-            report_id,
-            f"{moderator['full_name']} marked report #{report_id} as {status}.",
-            {"remove_task": remove_task, "flag_task": flag_reported_task},
-            ip_address=ip_address,
-            conn=conn,
-        )
+        log_activity(moderator["id"], moderator["role"], f"report_{status}", "report", report_id, f"Moderator #{moderator['id']} marked report #{report_id} as {status}.", {"remove_task": remove_task, "flag_task": flag_reported_task}, ip_address=ip_address, conn=conn)
 
     return {"id": report_id, "status": status, "resolution_notes": resolution_notes}
 
 
-def list_moderation_history(action_type: str | None, search: str, page: int, page_size: int, offset: int):
+def list_moderation_history(action_type: str | None, search: str, page: int, page_size: int, offset: int, actor_user_id: int | None = None):
     conditions = []
     params = []
     if action_type:
         conditions.append("ma.action_type = %s")
         params.append(action_type)
-    if search:
-        like = f"%{search.strip()}%"
-        conditions.append("(ma.reason ILIKE %s OR u.full_name ILIKE %s OR COALESCE(t.title, '') ILIKE %s)")
-        params.extend([like, like, like])
     where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-
-    total = fetch_one(
-        f"""
-        SELECT COUNT(*) AS total
-        FROM moderation_actions ma
-        JOIN users u ON u.id = ma.moderator_id
-        LEFT JOIN tasks t ON t.id = ma.task_id
-        {where_sql}
-        """,
-        tuple(params),
-    )["total"]
 
     rows = fetch_all(
         f"""
-        SELECT ma.*, u.full_name AS moderator_name, r.name AS moderator_role, t.title AS task_title
+        SELECT ma.*, u.full_name AS moderator_name, r.name AS moderator_role,
+               t.title AS task_title, t.is_encrypted AS task_is_encrypted
         FROM moderation_actions ma
         JOIN users u ON u.id = ma.moderator_id
         JOIN roles r ON r.id = u.role_id
         LEFT JOIN tasks t ON t.id = ma.task_id
         {where_sql}
         ORDER BY ma.created_at DESC
-        LIMIT %s OFFSET %s
+        LIMIT 250
         """,
-        tuple(params) + (page_size, offset),
+        tuple(params),
     )
+    mod_enc = load_encrypted_fields_batch("users", [r["moderator_id"] for r in rows], actor_user_id=actor_user_id)
+    task_enc = load_encrypted_fields_batch("tasks", [r["task_id"] for r in rows if r.get("task_id") and r.get("task_is_encrypted")], actor_user_id=actor_user_id)
 
-    return {
-        "items": [
+    q = (search or "").strip().lower()
+    items = []
+    for r in rows:
+        mname = mod_enc.get(str(r["moderator_id"]), {}).get("full_name", r["moderator_name"])
+        ttitle = task_enc.get(str(r["task_id"]), {}).get("title", r["task_title"]) if r.get("task_id") else None
+        if q and not (q in (r["reason"] or "").lower() or q in mname.lower() or q in (ttitle or "").lower()):
+            continue
+        items.append(
             {
                 "id": r["id"],
-                "moderator_name": r["moderator_name"],
+                "moderator_name": mname,
                 "moderator_role": r["moderator_role"],
                 "target_type": r["target_type"],
                 "target_id": r["target_id"],
                 "task_id": r["task_id"],
-                "task_title": r["task_title"],
+                "task_title": ttitle,
                 "action_type": r["action_type"],
                 "reason": r["reason"],
                 "metadata": r["metadata"],
                 "created_at": r["created_at"].isoformat(),
             }
-            for r in rows
-        ],
+        )
+    total = len(items)
+    return {
+        "items": items[offset : offset + page_size],
         "pagination": {
-            "page": page,
-            "page_size": page_size,
-            "total": int(total),
-            "total_pages": max(1, (int(total) + page_size - 1) // page_size),
+            "page": page, "page_size": page_size, "total": total,
+            "total_pages": max(1, (total + page_size - 1) // page_size),
         },
     }

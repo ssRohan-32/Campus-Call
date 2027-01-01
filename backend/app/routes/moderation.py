@@ -21,14 +21,19 @@ moderation_bp = Blueprint("moderation", __name__, url_prefix="/api/moderation")
 @moderation_bp.get("/dashboard")
 @require_roles("moderator", "superadmin")
 def dashboard():
-    return jsonify(get_moderator_dashboard())
+    return jsonify(get_moderator_dashboard(actor_user_id=g.current_user["id"]))
 
 
 @moderation_bp.get("/tasks")
 @require_roles("moderator", "superadmin")
 def mod_tasks():
     page, page_size, offset = parse_pagination(request.args, default_size=12)
-    return jsonify(list_tasks(request.args.to_dict(), page, page_size, offset, public_only=False))
+    return jsonify(
+        list_tasks(
+            request.args.to_dict(), page, page_size, offset,
+            public_only=False, actor_user_id=g.current_user["id"], include_private_ids=True,
+        )
+    )
 
 
 @moderation_bp.get("/tasks/pending")
@@ -37,7 +42,12 @@ def pending_tasks():
     page, page_size, offset = parse_pagination(request.args, default_size=12)
     filters = request.args.to_dict()
     filters["status"] = "pending_approval"
-    return jsonify(list_tasks(filters, page, page_size, offset, public_only=False))
+    return jsonify(
+        list_tasks(
+            filters, page, page_size, offset,
+            public_only=False, actor_user_id=g.current_user["id"], include_private_ids=True,
+        )
+    )
 
 
 @moderation_bp.post("/tasks/<int:task_id>/approve")
@@ -85,6 +95,7 @@ def submissions():
             page=page,
             page_size=page_size,
             offset=offset,
+            actor_user_id=g.current_user["id"],
         )
     )
 
@@ -117,6 +128,7 @@ def reports():
             page=page,
             page_size=page_size,
             offset=offset,
+            actor_user_id=g.current_user["id"],
         )
     )
 
@@ -140,5 +152,6 @@ def history():
             page=page,
             page_size=page_size,
             offset=offset,
+            actor_user_id=g.current_user["id"],
         )
     )

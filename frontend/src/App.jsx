@@ -49,6 +49,8 @@ import RewardManagementPage from './pages/admin/RewardManagementPage';
 import PointsManagementPage from './pages/admin/PointsManagementPage';
 import ActivityLogsPage from './pages/admin/ActivityLogsPage';
 import PlatformSettingsPage from './pages/admin/PlatformSettingsPage';
+import SecurityDashboardPage from './pages/admin/SecurityDashboardPage';
+import SecuritySettingsPage from './pages/shared/SecuritySettingsPage';
 
 export default function App() {
   return (
@@ -88,6 +90,7 @@ export default function App() {
               <Route path="rewards/my" element={<MyRedeemedRewardsPage />} />
               <Route path="points" element={<PointsHistoryPage />} />
               <Route path="notifications" element={<NotificationsPage />} />
+              <Route path="security" element={<SecuritySettingsPage />} />
               <Route path="profile" element={<ProfileSettingsPage />} />
             </Route>
 
@@ -108,6 +111,7 @@ export default function App() {
               <Route path="tasks" element={<ModeratorTaskManagementPage />} />
               <Route path="tasks/:id" element={<TaskDetailPage />} />
               <Route path="history" element={<ModerationHistoryPage />} />
+              <Route path="security" element={<SecuritySettingsPage />} />
             </Route>
 
             {/* SuperAdmin Routes */}
@@ -129,6 +133,8 @@ export default function App() {
               <Route path="partners" element={<PartnerManagementPage />} />
               <Route path="rewards" element={<RewardManagementPage />} />
               <Route path="points" element={<PointsManagementPage />} />
+              <Route path="security" element={<SecurityDashboardPage />} />
+              <Route path="security-settings" element={<SecuritySettingsPage />} />
               <Route path="activity-logs" element={<ActivityLogsPage />} />
               <Route path="settings" element={<PlatformSettingsPage />} />
             </Route>

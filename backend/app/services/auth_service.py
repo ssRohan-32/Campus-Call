@@ -1,14 +1,54 @@
+"""Authentication service integrated with:
+- Keyed HMAC-SHA256 blind indexes for username, email & student ID lookup
+- Hybrid RSA-OAEP-2048 + AES-256-GCM encryption of PII before DB storage
+- Custom PBKDF2-HMAC-SHA256 password hashing (default 600,000 iterations)
+- Role HMAC integrity tags
+- Two-factor authentication (RFC 6238 TOTP) login challenges
+- Custom ECDSA-P256 signed sessions with refresh rotation & HttpOnly cookies
+"""
+from __future__ import annotations
+
 import secrets
-from ..auth import create_access_token, hash_password, load_user_by_id, verify_password
+from datetime import datetime, timedelta, timezone
+
+from psycopg.types.json import Jsonb
+
+from ..auth import load_user_by_id
+from ..config import Config
 from ..db import execute, execute_returning, fetch_one, get_conn
 from ..errors import ConflictError, ForbiddenError, UnauthorizedError, ValidationError
+from ..security.authentication.password_service import (
+    hash_password_pbkdf2,
+    validate_password_policy,
+    verify_password_pbkdf2,
+)
+from ..security.authentication.session_manager import create_session, revoke_all_user_sessions
+from ..security.authentication.two_factor import (
+    MAX_TOTP_FAILURES,
+    build_otpauth_uri,
+    compute_lockout_time,
+    consume_recovery_code,
+    decrypt_totp_secret,
+    encrypt_totp_secret,
+    generate_qr_svg_data_uri,
+    generate_recovery_codes,
+    generate_totp_secret,
+    is_totp_locked,
+    verify_totp_code,
+)
+from ..security.services.access_control import assert_role_integrity
+from ..security.services.audit_service import record_security_event
+from ..security.services.integrity_service import compute_role_hmac
+from ..security.services.secure_storage import (
+    compute_blind_index,
+    store_encrypted_fields,
+)
 from ..validators import (
     optional_str,
     parse_bool,
     require_str,
     validate_bracu_student_email,
     validate_email,
-    validate_password,
     validate_student_id,
 )
 from .notification_service import create_notification, get_bool_setting, get_int_setting, log_activity
@@ -18,6 +58,7 @@ def serialize_user(user: dict) -> dict:
     base = {
         "id": user["id"],
         "full_name": user["full_name"],
+        "username": user.get("username") or "",
         "email": user["email"],
         "role": user["role"],
         "status": user["status"],
@@ -25,6 +66,13 @@ def serialize_user(user: dict) -> dict:
         "avatar_url": user.get("avatar_url"),
         "last_login_at": user["last_login_at"].isoformat() if user.get("last_login_at") else None,
         "created_at": user["created_at"].isoformat() if user.get("created_at") else None,
+        "security": {
+            "totp_enabled": bool(user.get("totp_enabled")),
+            "recovery_codes_remaining": int(user.get("recovery_codes_remaining") or 0),
+            "password_algo": user.get("password_algo") or "PBKDF2-HMAC-SHA256",
+            "password_iterations": int(user.get("password_iterations") or Config.PBKDF2_ITERATIONS),
+            "is_encrypted": bool(user.get("is_encrypted")),
+        },
     }
     if user["role"] == "student":
         base["profile"] = {
@@ -44,13 +92,41 @@ def serialize_user(user: dict) -> dict:
     return base
 
 
-def register_student(data: dict, ip_address: str | None = None):
+def _find_user_security_by_identifier(identifier: str):
+    cleaned = identifier.strip().lower()
+    bi_email = compute_blind_index("email", cleaned)
+    bi_user = compute_blind_index("username", cleaned)
+    return fetch_one(
+        """
+        SELECT
+            u.id, u.status, u.is_encrypted, r.name AS role,
+            us.password_salt, us.password_hash, us.password_iterations, us.password_algo,
+            us.totp_enabled, us.totp_secret_enc, us.totp_pending_secret_enc,
+            us.totp_last_timestep, us.totp_failed_attempts, us.totp_locked_until,
+            us.recovery_codes_hashes, us.recovery_codes_remaining,
+            us.role_hmac, us.role_hmac_key_version
+        FROM user_security us
+        JOIN users u ON u.id = us.user_id
+        JOIN roles r ON r.id = u.role_id
+        WHERE us.email_blind_index = %s OR us.username_blind_index = %s
+        LIMIT 1
+        """,
+        (bi_email, bi_user),
+    )
+
+
+def register_student(data: dict, ip_address: str | None = None, user_agent: str | None = None):
     if not get_bool_setting("allow_new_registrations", True):
         raise ForbiddenError("New student registrations are temporarily paused.")
 
     full_name = require_str(data, "full_name", "Full name", min_len=2, max_len=120)
     email = validate_bracu_student_email(require_str(data, "email", "Email"))
-    password = validate_password(require_str(data, "password", "Password", min_len=8, max_len=128))
+    raw_username = optional_str(data, "username", 80) or email.split("@")[0]
+    username = raw_username.strip().lower()
+    if len(username) < 3:
+        raise ValidationError("Username must be at least 3 characters.")
+
+    password = validate_password_policy(require_str(data, "password", "Password", min_len=8, max_len=128))
     student_id_number = validate_student_id(require_str(data, "student_id_number", "Student ID"))
     department = optional_str(data, "department", 120) or "Computer Science & Engineering"
     program = optional_str(data, "program", 120) or "B.Sc. in CSE"
@@ -63,21 +139,17 @@ def register_student(data: dict, ip_address: str | None = None):
             "You must agree to the BRAC University Academic Integrity Policy to join CampusCall."
         )
 
-    pw_hash = hash_password(password)
+    email_bi = compute_blind_index("email", email)
+    username_bi = compute_blind_index("username", username)
+    sid_bi = compute_blind_index("student_id", student_id_number)
+    pw_bundle = hash_password_pbkdf2(password, iterations=Config.PBKDF2_ITERATIONS)
 
     with get_conn() as conn:
-        existing_email = fetch_one(
-            "SELECT id FROM users WHERE LOWER(email) = LOWER(%s)", (email,), conn=conn
-        )
-        if existing_email:
+        if fetch_one("SELECT user_id FROM user_security WHERE email_blind_index = %s", (email_bi,), conn=conn):
             raise ConflictError("An account with this BRAC University email already exists.")
-
-        existing_sid = fetch_one(
-            "SELECT user_id FROM student_profiles WHERE UPPER(student_id_number) = UPPER(%s)",
-            (student_id_number,),
-            conn=conn,
-        )
-        if existing_sid:
+        if fetch_one("SELECT user_id FROM user_security WHERE username_blind_index = %s", (username_bi,), conn=conn):
+            raise ConflictError("This username is already taken.")
+        if fetch_one("SELECT user_id FROM user_security WHERE student_id_blind_index = %s", (sid_bi,), conn=conn):
             raise ConflictError("This BRAC University Student ID is already registered.")
 
         role_row = fetch_one("SELECT id FROM roles WHERE name = 'student'", conn=conn)
@@ -86,26 +158,66 @@ def register_student(data: dict, ip_address: str | None = None):
 
         welcome_bonus = get_int_setting("welcome_bonus_points", 0, conn=conn)
 
+        # Insert placeholder values ONLY in plaintext columns (real PII goes into encrypted_records!)
         new_user = execute_returning(
             """
-            INSERT INTO users (role_id, full_name, email, password_hash, status, phone, last_login_at)
-            VALUES (%s, %s, %s, %s, 'active', %s, NOW())
+            INSERT INTO users (
+                role_id, full_name, username, email, password_hash,
+                status, phone, is_encrypted, last_login_at
+            )
+            VALUES (%s, '[ENCRYPTED]', '[ENCRYPTED]', %s, '[PBKDF2-SECURED]', 'active', NULL, TRUE, NOW())
             RETURNING id
             """,
-            (role_row["id"], full_name, email, pw_hash, phone),
+            (role_row["id"], f"pending_{secrets.token_hex(6)}@encrypted.local"),
             conn=conn,
         )
         user_id = new_user["id"]
+        execute("UPDATE users SET email = %s WHERE id = %s", (f"enc_{user_id}@encrypted.local", user_id), conn=conn)
+
+        role_mac = compute_role_hmac(user_id, "student", 1)
+        execute(
+            """
+            INSERT INTO user_security (
+                user_id, username_blind_index, email_blind_index, student_id_blind_index,
+                password_algo, password_salt, password_hash, password_iterations,
+                role_hmac, role_hmac_key_version
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
+            """,
+            (
+                user_id, username_bi, email_bi, sid_bi,
+                pw_bundle["password_algo"], pw_bundle["password_salt"],
+                pw_bundle["password_hash"], pw_bundle["password_iterations"],
+                role_mac,
+            ),
+            conn=conn,
+        )
+
+        # Hybrid RSA-OAEP-2048 + AES-256-GCM encryption of user identity
+        store_encrypted_fields(
+            "users",
+            user_id,
+            {"full_name": full_name, "username": username, "email": email, "phone": phone},
+            metadata={"role": "student"},
+            conn=conn,
+        )
 
         execute(
             """
             INSERT INTO student_profiles (
-                user_id, student_id_number, department, program, semester,
-                points_balance, lifetime_points_earned, academic_integrity_agreed
+                user_id, student_id_number, department, program, semester, bio,
+                points_balance, lifetime_points_earned, academic_integrity_agreed, is_encrypted
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
+            VALUES (%s, %s, %s, %s, %s, '', %s, %s, TRUE, TRUE)
             """,
-            (user_id, student_id_number, department, program, semester, welcome_bonus, welcome_bonus),
+            (user_id, f"ENC-{user_id}", department, program, semester, welcome_bonus, welcome_bonus),
+            conn=conn,
+        )
+        store_encrypted_fields(
+            "student_profiles",
+            user_id,
+            {"student_id_number": student_id_number, "bio": ""},
+            metadata={"user_id": user_id},
             conn=conn,
         )
 
@@ -119,81 +231,412 @@ def register_student(data: dict, ip_address: str | None = None):
                 )
                 VALUES (%s, 'bonus', %s, %s, %s, %s)
                 """,
-                (
-                    user_id,
-                    welcome_bonus,
-                    welcome_bonus,
-                    "Welcome bonus points for joining CampusCall",
-                    ref,
-                ),
+                (user_id, welcome_bonus, welcome_bonus, "Welcome bonus points for joining CampusCall", ref),
                 conn=conn,
             )
 
         create_notification(
             user_id,
             "Welcome to CampusCall!",
-            (
-                f"Your BRAC University student account is active."
-                + (f" You received {welcome_bonus} welcome bonus points." if welcome_bonus > 0 else "")
-            ),
+            "Your BRAC University student account is active and protected with hybrid encryption."
+            + (f" You received {welcome_bonus} welcome bonus points." if welcome_bonus > 0 else ""),
             "system",
             "/student/dashboard",
             conn=conn,
         )
-
         log_activity(
             user_id,
             "student",
             "user_registered",
             "user",
             user_id,
-            f"Student {full_name} ({student_id_number}) registered.",
-            {"email": email, "department": department, "welcome_bonus": welcome_bonus},
+            f"New student account #{user_id} registered ({department}).",
+            {"department": department, "welcome_bonus": welcome_bonus},
             ip_address=ip_address,
+            conn=conn,
+        )
+        record_security_event(
+            event_type="user_registered",
+            outcome="success",
+            user_id=user_id,
+            severity="info",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata={"password_algo": pw_bundle["password_algo"], "iterations": pw_bundle["password_iterations"]},
             conn=conn,
         )
 
     user = load_user_by_id(user_id)
-    token = create_access_token(user["id"], user["role"], user["email"])
-    return {"token": token, "user": serialize_user(user)}
+    session_bundle = create_session(user, ip_address=ip_address, user_agent=user_agent)
+    return {"user": serialize_user(user), "session": session_bundle, "requires_2fa": False}
 
 
-def login_user(data: dict, ip_address: str | None = None):
-    email = validate_email(require_str(data, "email", "Email"))
+def login_step_one(data: dict, ip_address: str | None = None, user_agent: str | None = None):
+    identifier = require_str(data, "email", "Email or username", min_len=2, max_len=180)
     password = require_str(data, "password", "Password", min_len=1, max_len=128)
 
-    row = fetch_one(
-        """
-        SELECT u.id, u.email, u.password_hash, u.status, u.full_name, r.name AS role
-        FROM users u
-        JOIN roles r ON r.id = u.role_id
-        WHERE LOWER(u.email) = LOWER(%s)
-        """,
-        (email,),
-    )
-    if not row or not verify_password(password, row["password_hash"]):
-        raise UnauthorizedError("Invalid email or password.")
+    sec_row = _find_user_security_by_identifier(identifier)
+    if not sec_row:
+        record_security_event(
+            event_type="login_failed",
+            outcome="failure",
+            severity="warning",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata={"reason": "account_not_found"},
+        )
+        raise UnauthorizedError("Invalid email/username or password.")
 
-    if row["status"] != "active":
+    valid_pw = verify_password_pbkdf2(
+        password,
+        sec_row["password_salt"],
+        sec_row["password_hash"],
+        sec_row["password_iterations"],
+    )
+    if not valid_pw:
+        record_security_event(
+            event_type="login_failed",
+            outcome="failure",
+            user_id=sec_row["id"],
+            severity="warning",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata={"reason": "invalid_password"},
+        )
+        raise UnauthorizedError("Invalid email/username or password.")
+
+    if sec_row["status"] != "active":
+        record_security_event(
+            event_type="login_blocked",
+            outcome="blocked",
+            user_id=sec_row["id"],
+            severity="warning",
+            ip_address=ip_address,
+            metadata={"reason": "account_suspended"},
+        )
         raise ForbiddenError("Your account has been suspended. Please contact CampusCall administration.")
 
+    # Verify user role HMAC BEFORE proceeding!
+    assert_role_integrity(sec_row, ip_address=ip_address)
+
+    # If 2FA is enabled, DO NOT issue any session token or cookie yet! Issue a short-lived challenge.
+    if sec_row["totp_enabled"]:
+        challenge_id = f"chl_{secrets.token_hex(16)}"
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=Config.LOGIN_CHALLENGE_TTL_SECONDS)
+        execute(
+            """
+            INSERT INTO auth_challenges (challenge_id, user_id, purpose, expires_at)
+            VALUES (%s, %s, 'login_2fa', %s)
+            """,
+            (challenge_id, sec_row["id"], expires_at),
+        )
+        record_security_event(
+            event_type="login_2fa_challenge_issued",
+            outcome="success",
+            user_id=sec_row["id"],
+            severity="info",
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        return {
+            "requires_2fa": True,
+            "challenge_id": challenge_id,
+            "expires_in": Config.LOGIN_CHALLENGE_TTL_SECONDS,
+            "message": "Enter the 6-digit code from your authenticator app or a recovery code.",
+        }
+
     with get_conn() as conn:
-        execute("UPDATE users SET last_login_at = NOW() WHERE id = %s", (row["id"],), conn=conn)
+        execute("UPDATE users SET last_login_at = NOW() WHERE id = %s", (sec_row["id"],), conn=conn)
         log_activity(
-            row["id"],
-            row["role"],
+            sec_row["id"],
+            sec_row["role"],
             "user_login",
             "user",
-            row["id"],
-            f"{row['full_name']} logged in.",
-            {"role": row["role"]},
+            sec_row["id"],
+            f"User #{sec_row['id']} ({sec_row['role']}) logged in.",
+            {"role": sec_row["role"], "2fa": False},
             ip_address=ip_address,
             conn=conn,
         )
+        record_security_event(
+            event_type="login_success",
+            outcome="success",
+            user_id=sec_row["id"],
+            severity="info",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata={"role": sec_row["role"], "2fa": False},
+            conn=conn,
+        )
 
-    user = load_user_by_id(row["id"])
-    token = create_access_token(user["id"], user["role"], user["email"])
-    return {"token": token, "user": serialize_user(user)}
+    user = load_user_by_id(sec_row["id"])
+    session_bundle = create_session(user, ip_address=ip_address, user_agent=user_agent)
+    return {"requires_2fa": False, "user": serialize_user(user), "session": session_bundle}
+
+
+def login_step_two_verify(data: dict, ip_address: str | None = None, user_agent: str | None = None):
+    challenge_id = require_str(data, "challenge_id", "Challenge ID", min_len=5, max_len=80)
+    otp_code = optional_str(data, "otp_code", 16)
+    recovery_code = optional_str(data, "recovery_code", 32)
+
+    if not otp_code and not recovery_code:
+        raise ValidationError("Enter either a 6-digit OTP code or a recovery code.")
+
+    with get_conn() as conn:
+        chl = fetch_one(
+            "SELECT * FROM auth_challenges WHERE challenge_id = %s FOR UPDATE",
+            (challenge_id,),
+            conn=conn,
+        )
+        if not chl or chl["is_consumed"] or chl["purpose"] != "login_2fa":
+            raise UnauthorizedError("Invalid or expired 2FA challenge.")
+        if chl["expires_at"] <= datetime.now(timezone.utc):
+            raise UnauthorizedError("2FA challenge expired. Please sign in again.")
+        if int(chl["attempts"]) >= int(chl["max_attempts"]):
+            raise ForbiddenError("Too many failed 2FA attempts. Please start a new login.")
+
+        sec = fetch_one(
+            """
+            SELECT us.*, r.name AS role, u.status
+            FROM user_security us
+            JOIN users u ON u.id = us.user_id
+            JOIN roles r ON r.id = u.role_id
+            WHERE us.user_id = %s
+            FOR UPDATE OF us
+            """,
+            (chl["user_id"],),
+            conn=conn,
+        )
+        if not sec or sec["status"] != "active":
+            raise ForbiddenError("Account unavailable.")
+        if is_totp_locked(sec["totp_locked_until"]):
+            raise ForbiddenError("2FA temporarily locked due to repeated failures. Try again later.")
+
+        verified = False
+        used_method = "totp"
+        matched_step = None
+        new_recovery_hashes = sec["recovery_codes_hashes"] or []
+
+        if otp_code:
+            secret_b32 = decrypt_totp_secret(sec["user_id"], sec["totp_secret_enc"], ip_address=ip_address, conn=conn)
+            ok, matched_step, reason = verify_totp_code(
+                secret_b32, otp_code, last_timestep=sec["totp_last_timestep"]
+            )
+            if ok:
+                verified = True
+            else:
+                fails = int(sec["totp_failed_attempts"]) + 1
+                lock_until = compute_lockout_time() if fails >= MAX_TOTP_FAILURES else None
+                execute(
+                    "UPDATE user_security SET totp_failed_attempts = %s, totp_locked_until = %s WHERE user_id = %s",
+                    (fails, lock_until, sec["user_id"]),
+                    conn=conn,
+                )
+                execute("UPDATE auth_challenges SET attempts = attempts + 1 WHERE id = %s", (chl["id"],), conn=conn)
+                record_security_event(
+                    event_type="totp_failed",
+                    outcome="blocked" if reason == "replay_detected" else "failure",
+                    user_id=sec["user_id"],
+                    severity="warning",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    metadata={"reason": reason, "attempts": fails},
+                )
+                conn.commit()
+                if reason == "replay_detected":
+                    raise UnauthorizedError("This OTP code has already been used (replay blocked). Wait for the next code.")
+                raise UnauthorizedError("Invalid 6-digit authenticator code.")
+        else:
+            ok, remaining = consume_recovery_code(recovery_code, new_recovery_hashes)
+            if ok:
+                verified = True
+                used_method = "recovery_code"
+                new_recovery_hashes = remaining
+            else:
+                execute("UPDATE auth_challenges SET attempts = attempts + 1 WHERE id = %s", (chl["id"],), conn=conn)
+                record_security_event(
+                    event_type="totp_failed",
+                    outcome="failure",
+                    user_id=sec["user_id"],
+                    severity="warning",
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    metadata={"reason": "invalid_recovery_code"},
+                )
+                conn.commit()
+                raise UnauthorizedError("Invalid recovery code.")
+
+        if verified:
+            execute("UPDATE auth_challenges SET is_consumed = TRUE WHERE id = %s", (chl["id"],), conn=conn)
+            execute(
+                """
+                UPDATE user_security
+                SET totp_last_timestep = COALESCE(%s, totp_last_timestep),
+                    totp_failed_attempts = 0,
+                    totp_locked_until = NULL,
+                    recovery_codes_hashes = %s,
+                    recovery_codes_remaining = %s
+                WHERE user_id = %s
+                """,
+                (matched_step, Jsonb(new_recovery_hashes), len(new_recovery_hashes), sec["user_id"]),
+                conn=conn,
+            )
+            execute("UPDATE users SET last_login_at = NOW() WHERE id = %s", (sec["user_id"],), conn=conn)
+            record_security_event(
+                event_type="login_success",
+                outcome="success",
+                user_id=sec["user_id"],
+                severity="info",
+                ip_address=ip_address,
+                user_agent=user_agent,
+                metadata={"role": sec["role"], "2fa": True, "method": used_method},
+                conn=conn,
+            )
+
+    user = load_user_by_id(chl["user_id"])
+    session_bundle = create_session(user, ip_address=ip_address, user_agent=user_agent)
+    return {"user": serialize_user(user), "session": session_bundle, "method": used_method}
+
+
+def start_totp_enrollment(user: dict, ip_address: str | None = None):
+    secret_b32 = generate_totp_secret()
+    enc_env = encrypt_totp_secret(user["id"], "totp_pending_secret_enc", secret_b32)
+    execute(
+        "UPDATE user_security SET totp_pending_secret_enc = %s WHERE user_id = %s",
+        (Jsonb(enc_env), user["id"]),
+    )
+    otpauth_uri = build_otpauth_uri(secret_b32, user["email"])
+    qr_svg_uri = generate_qr_svg_data_uri(otpauth_uri)
+    record_security_event(
+        event_type="totp_enrollment_started",
+        outcome="success",
+        user_id=user["id"],
+        ip_address=ip_address,
+    )
+    return {
+        "secret_manual_entry": secret_b32,
+        "otpauth_uri": otpauth_uri,
+        "qr_code_data_uri": qr_svg_uri,
+    }
+
+
+def confirm_totp_enrollment(user: dict, otp_code: str, ip_address: str | None = None):
+    with get_conn() as conn:
+        sec = fetch_one(
+            "SELECT totp_pending_secret_enc FROM user_security WHERE user_id = %s FOR UPDATE",
+            (user["id"],),
+            conn=conn,
+        )
+        if not sec or not sec["totp_pending_secret_enc"]:
+            raise ValidationError("No pending 2FA enrollment found. Start enrollment first.")
+
+        secret_b32 = decrypt_totp_secret(user["id"], sec["totp_pending_secret_enc"], ip_address=ip_address, conn=conn)
+        ok, step, reason = verify_totp_code(secret_b32, otp_code)
+        if not ok:
+            record_security_event(
+                event_type="totp_enrollment_failed",
+                outcome="failure",
+                user_id=user["id"],
+                severity="warning",
+                ip_address=ip_address,
+                metadata={"reason": reason},
+            )
+            raise ValidationError("Invalid 6-digit verification code. Check your authenticator clock and retry.")
+
+        active_env = encrypt_totp_secret(user["id"], "totp_secret_enc", secret_b32, conn=conn)
+        plain_codes, hashed_codes = generate_recovery_codes()
+        execute(
+            """
+            UPDATE user_security
+            SET totp_enabled = TRUE,
+                totp_secret_enc = %s,
+                totp_pending_secret_enc = NULL,
+                totp_last_timestep = %s,
+                totp_failed_attempts = 0,
+                totp_locked_until = NULL,
+                recovery_codes_hashes = %s,
+                recovery_codes_remaining = %s
+            WHERE user_id = %s
+            """,
+            (Jsonb(active_env), step, Jsonb(hashed_codes), len(hashed_codes), user["id"]),
+            conn=conn,
+        )
+        record_security_event(
+            event_type="totp_enabled",
+            outcome="success",
+            user_id=user["id"],
+            ip_address=ip_address,
+            conn=conn,
+        )
+    return {"totp_enabled": True, "recovery_codes": plain_codes}
+
+
+def _verify_user_password(user_id: int, plain_password: str) -> bool:
+    sec = fetch_one(
+        "SELECT password_salt, password_hash, password_iterations FROM user_security WHERE user_id = %s",
+        (user_id,),
+    )
+    if not sec:
+        return False
+    return verify_password_pbkdf2(
+        plain_password, sec["password_salt"], sec["password_hash"], sec["password_iterations"]
+    )
+
+
+def disable_totp(user: dict, current_password: str, ip_address: str | None = None):
+    if not _verify_user_password(user["id"], current_password):
+        record_security_event(
+            event_type="totp_disable_failed",
+            outcome="failure",
+            user_id=user["id"],
+            severity="warning",
+            ip_address=ip_address,
+        )
+        raise ValidationError("Incorrect password. Reauthentication failed.")
+    execute(
+        """
+        UPDATE user_security
+        SET totp_enabled = FALSE,
+            totp_secret_enc = NULL,
+            totp_pending_secret_enc = NULL,
+            totp_last_timestep = NULL,
+            recovery_codes_hashes = '[]'::jsonb,
+            recovery_codes_remaining = 0
+        WHERE user_id = %s
+        """,
+        (user["id"],),
+    )
+    record_security_event(
+        event_type="totp_disabled",
+        outcome="success",
+        user_id=user["id"],
+        severity="warning",
+        ip_address=ip_address,
+    )
+    return {"totp_enabled": False}
+
+
+def regenerate_recovery_codes(user: dict, current_password: str, ip_address: str | None = None):
+    if not user.get("totp_enabled"):
+        raise ValidationError("Enable 2FA before generating recovery codes.")
+    if not _verify_user_password(user["id"], current_password):
+        raise ValidationError("Incorrect password. Reauthentication required.")
+    plain_codes, hashed_codes = generate_recovery_codes()
+    execute(
+        """
+        UPDATE user_security
+        SET recovery_codes_hashes = %s, recovery_codes_remaining = %s
+        WHERE user_id = %s
+        """,
+        (Jsonb(hashed_codes), len(hashed_codes), user["id"]),
+    )
+    record_security_event(
+        event_type="recovery_codes_regenerated",
+        outcome="success",
+        user_id=user["id"],
+        ip_address=ip_address,
+    )
+    return {"recovery_codes": plain_codes}
 
 
 def update_profile(user: dict, data: dict, ip_address: str | None = None):
@@ -205,12 +648,20 @@ def update_profile(user: dict, data: dict, ip_address: str | None = None):
 
     with get_conn() as conn:
         execute(
-            """
-            UPDATE users
-            SET full_name = %s, phone = %s, avatar_url = COALESCE(%s, avatar_url)
-            WHERE id = %s
-            """,
-            (full_name, phone, avatar_url, user["id"]),
+            "UPDATE users SET avatar_url = COALESCE(%s, avatar_url) WHERE id = %s",
+            (avatar_url, user["id"]),
+            conn=conn,
+        )
+        store_encrypted_fields(
+            "users",
+            user["id"],
+            {
+                "full_name": full_name,
+                "username": user.get("username") or user["email"].split("@")[0],
+                "email": user["email"],
+                "phone": phone,
+            },
+            metadata={"role": user["role"]},
             conn=conn,
         )
 
@@ -218,11 +669,7 @@ def update_profile(user: dict, data: dict, ip_address: str | None = None):
             department = optional_str(data, "department", 120) or user.get("department") or "Computer Science & Engineering"
             program = optional_str(data, "program", 120) or user.get("program") or "B.Sc. in CSE"
             semester = optional_str(data, "semester", 40) or user.get("semester") or "Spring 2026"
-            bio = data.get("bio")
-            if bio is None:
-                bio = user.get("bio") or ""
-            else:
-                bio = str(bio).strip()[:1000]
+            bio = str(data.get("bio") if data.get("bio") is not None else user.get("bio") or "").strip()[:1000]
 
             skills_raw = data.get("skills")
             if skills_raw is None:
@@ -237,10 +684,17 @@ def update_profile(user: dict, data: dict, ip_address: str | None = None):
             execute(
                 """
                 UPDATE student_profiles
-                SET department = %s, program = %s, semester = %s, bio = %s, skills = %s
+                SET department = %s, program = %s, semester = %s, skills = %s
                 WHERE user_id = %s
                 """,
-                (department, program, semester, bio, skills, user["id"]),
+                (department, program, semester, skills, user["id"]),
+                conn=conn,
+            )
+            store_encrypted_fields(
+                "student_profiles",
+                user["id"],
+                {"student_id_number": user.get("student_id_number") or "", "bio": bio},
+                metadata={"user_id": user["id"]},
                 conn=conn,
             )
 
@@ -250,7 +704,7 @@ def update_profile(user: dict, data: dict, ip_address: str | None = None):
             "profile_updated",
             "user",
             user["id"],
-            f"{full_name} updated profile details.",
+            f"User #{user['id']} updated profile details.",
             ip_address=ip_address,
             conn=conn,
         )
@@ -261,23 +715,52 @@ def update_profile(user: dict, data: dict, ip_address: str | None = None):
 
 def change_password(user: dict, data: dict, ip_address: str | None = None):
     current_password = require_str(data, "current_password", "Current password", min_len=1)
-    new_password = validate_password(require_str(data, "new_password", "New password", min_len=8))
+    new_password = validate_password_policy(require_str(data, "new_password", "New password", min_len=8))
 
-    row = fetch_one("SELECT password_hash FROM users WHERE id = %s", (user["id"],))
-    if not row or not verify_password(current_password, row["password_hash"]):
+    if not _verify_user_password(user["id"], current_password):
+        record_security_event(
+            event_type="password_change_failed",
+            outcome="failure",
+            user_id=user["id"],
+            severity="warning",
+            ip_address=ip_address,
+        )
         raise ValidationError("Current password is incorrect.")
 
-    new_hash = hash_password(new_password)
+    pw_bundle = hash_password_pbkdf2(new_password, iterations=Config.PBKDF2_ITERATIONS)
     with get_conn() as conn:
-        execute("UPDATE users SET password_hash = %s WHERE id = %s", (new_hash, user["id"]), conn=conn)
+        execute(
+            """
+            UPDATE user_security
+            SET password_algo = %s, password_salt = %s,
+                password_hash = %s, password_iterations = %s
+            WHERE user_id = %s
+            """,
+            (
+                pw_bundle["password_algo"], pw_bundle["password_salt"],
+                pw_bundle["password_hash"], pw_bundle["password_iterations"],
+                user["id"],
+            ),
+            conn=conn,
+        )
         log_activity(
             user["id"],
             user["role"],
             "password_changed",
             "user",
             user["id"],
-            f"{user['full_name']} changed account password.",
+            f"User #{user['id']} changed password (PBKDF2-HMAC-SHA256).",
             ip_address=ip_address,
             conn=conn,
         )
-    return {"message": "Password updated successfully."}
+        record_security_event(
+            event_type="password_changed",
+            outcome="success",
+            user_id=user["id"],
+            ip_address=ip_address,
+            metadata={"iterations": pw_bundle["password_iterations"]},
+            conn=conn,
+        )
+    # Revoke other sessions upon password change for safety
+    revoke_all_user_sessions(user["id"], reason="password_changed", ip_address=ip_address)
+    return {"message": "Password updated successfully. Please log in again with your new password."}

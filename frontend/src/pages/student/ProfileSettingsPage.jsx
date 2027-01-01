@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { Save, Lock } from 'lucide-react';
 import { api } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
@@ -7,8 +8,9 @@ import { Avatar, PageHeader } from '../../components/ui';
 import { BRACU_DEPARTMENTS } from '../../utils/constants';
 
 export default function ProfileSettingsPage() {
-  const { user, refreshMe } = useAuth();
+  const { user, refreshMe, logout } = useAuth();
   const toast = useToast();
+  const navigate = useNavigate();
 
   const [profileForm, setProfileForm] = useState({
     full_name: user?.full_name || '',
@@ -51,7 +53,9 @@ export default function ProfileSettingsPage() {
         new_password: pwForm.new_password,
       });
       setPwForm({ current_password: '', new_password: '', confirm: '' });
-      toast.success('Password changed successfully.');
+      toast.success('Password updated! Please sign in again with your new password.');
+      await logout();
+      navigate('/login', { replace: true });
     } catch (err) {
       toast.error(err.message);
     } finally {

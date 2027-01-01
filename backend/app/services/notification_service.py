@@ -1,6 +1,10 @@
+"""Notification, activity-log (encrypted at rest!), and platform settings helpers."""
+from __future__ import annotations
+
 import json
 from psycopg.types.json import Jsonb
 from ..db import execute, execute_returning, fetch_all, fetch_one
+from ..security.services.secure_storage import load_encrypted_fields_batch, store_encrypted_fields
 
 
 def create_notification(
@@ -11,15 +15,39 @@ def create_notification(
     link_url: str | None = None,
     conn=None,
 ):
-    return execute_returning(
+    row = execute_returning(
         """
-        INSERT INTO notifications (user_id, title, message, type, link_url)
-        VALUES (%s, %s, %s, %s, %s)
-        RETURNING id, user_id, title, message, type, link_url, is_read, created_at
+        INSERT INTO notifications (user_id, title, message, type, link_url, is_encrypted)
+        VALUES (%s, '[ENCRYPTED]', '[ENCRYPTED]', %s, %s, TRUE)
+        RETURNING id, user_id, type, link_url, is_read, created_at
         """,
-        (user_id, title[:160], message, ntype, link_url),
+        (user_id, ntype, link_url),
         conn=conn,
     )
+    store_encrypted_fields(
+        "notifications",
+        row["id"],
+        {"title": title[:160], "message": message},
+        metadata={"user_id": user_id, "type": ntype},
+        conn=conn,
+    )
+    row["title"] = title[:160]
+    row["message"] = message
+    return row
+
+
+def decrypt_notifications(rows: list[dict], actor_user_id: int | None = None, ip_address: str | None = None) -> list[dict]:
+    enc_ids = [r["id"] for r in rows if r.get("is_encrypted")]
+    enc_map = load_encrypted_fields_batch("notifications", enc_ids, actor_user_id=actor_user_id, ip_address=ip_address)
+    out = []
+    for r in rows:
+        item = dict(r)
+        if item.get("is_encrypted"):
+            fields = enc_map.get(str(item["id"]), {})
+            item["title"] = fields.get("title", "[Encrypted]")
+            item["message"] = fields.get("message", "[Encrypted]")
+        out.append(item)
+    return out
 
 
 def notify_roles(
@@ -55,12 +83,13 @@ def log_activity(
     ip_address: str | None = None,
     conn=None,
 ):
-    return execute_returning(
+    row = execute_returning(
         """
         INSERT INTO activity_logs (
-            actor_id, actor_role, action, entity_type, entity_id, summary, details, ip_address
+            actor_id, actor_role, action, entity_type, entity_id,
+            summary, details, ip_address, is_encrypted
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, '[ENCRYPTED]', %s, %s, TRUE)
         RETURNING id
         """,
         (
@@ -69,12 +98,31 @@ def log_activity(
             action[:80],
             entity_type[:40],
             entity_id,
-            summary,
             Jsonb(details or {}),
             ip_address[:64] if ip_address else None,
         ),
         conn=conn,
     )
+    store_encrypted_fields(
+        "activity_logs",
+        row["id"],
+        {"summary": summary},
+        metadata={"action": action[:80], "entity_type": entity_type[:40]},
+        conn=conn,
+    )
+    return row
+
+
+def decrypt_activity_logs(rows: list[dict], actor_user_id: int | None = None, ip_address: str | None = None) -> list[dict]:
+    enc_ids = [r["id"] for r in rows if r.get("is_encrypted")]
+    enc_map = load_encrypted_fields_batch("activity_logs", enc_ids, actor_user_id=actor_user_id, ip_address=ip_address)
+    out = []
+    for r in rows:
+        item = dict(r)
+        if item.get("is_encrypted"):
+            item["summary"] = enc_map.get(str(item["id"]), {}).get("summary", "[Encrypted]")
+        out.append(item)
+    return out
 
 
 def get_setting(key: str, default=None, conn=None):

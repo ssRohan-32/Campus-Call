@@ -48,7 +48,7 @@ def _extract_reward_payload():
 @admin_bp.get("/dashboard")
 @require_roles("superadmin")
 def dashboard():
-    return jsonify(get_admin_dashboard())
+    return jsonify(get_admin_dashboard(actor_user_id=g.current_user["id"]))
 
 
 @admin_bp.get("/students")
@@ -63,6 +63,7 @@ def students():
             page,
             page_size,
             offset,
+            actor_user_id=g.current_user["id"],
         )
     )
 
@@ -79,6 +80,7 @@ def moderators():
             page,
             page_size,
             offset,
+            actor_user_id=g.current_user["id"],
         )
     )
 
@@ -150,7 +152,7 @@ def edit_category(category_id: int):
 @admin_bp.get("/partners")
 @require_roles("superadmin")
 def get_partners():
-    return jsonify({"items": list_partners(include_inactive=True)})
+    return jsonify({"items": list_partners(include_inactive=True, decrypt_private=True, actor_user_id=g.current_user["id"])})
 
 
 @admin_bp.post("/partners")
@@ -231,6 +233,7 @@ def activity_logs():
             page=page,
             page_size=page_size,
             offset=offset,
+            actor_user_id=g.current_user["id"],
         )
     )
 
@@ -255,7 +258,7 @@ def edit_settings():
 @admin_bp.get("/messages")
 @require_roles("superadmin")
 def contact_messages():
-    return jsonify({"items": list_contact_messages()})
+    return jsonify({"items": list_contact_messages(actor_user_id=g.current_user["id"])})
 
 
 @admin_bp.put("/messages/<int:message_id>/status")
